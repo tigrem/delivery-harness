@@ -26,11 +26,11 @@ class _RecordingProvider:
 
     def create_issue(self, repo, *, title, body):
         self.calls.append(("create_issue", title))
-        return "test-issue"
+        return "https://issues.example.invalid/harness/1"
 
     def publish(self, repo, commit, required_files):
         self.calls.append(("publish", commit))
-        return False
+        return ""
 
 
 class HarnessFixture:

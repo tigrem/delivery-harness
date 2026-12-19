@@ -111,6 +111,9 @@ class ChangeReviewWorkflowTests(unittest.TestCase):
         self.assertEqual(provenance["commit_sha"], result["commit_sha"])
         self.assertEqual(provenance["checks"], "passed")
         self.assertFalse(provenance["remote_verified"])
+        self.assertIsNone(provenance["verified_sha"])
+        self.assertEqual(provenance["issue_url"],
+                         "https://issues.example.invalid/harness/1")
         self.assertIsNotNone(self.fx.store.query_one(
             "SELECT 1 FROM releases WHERE product_id='check-order-1' AND version='1.0.0'"))
         self.assertEqual(self.world.change_reports, [])
@@ -122,6 +125,27 @@ class ChangeReviewWorkflowTests(unittest.TestCase):
         self.assertEqual(audit_data["reviewer"], "alice")
         self.assertEqual(audit_data["checks"], "passed")
         self.assertEqual(audit_data["commit_sha"], result["commit_sha"])
+
+    def test_change_release_persists_remote_verification(self):
+        class VerifyingProvider:
+            def ensure_repository(self, repo):
+                return None
+
+            def create_issue(self, repo, *, title, body):
+                return "https://issues.example.invalid/2"
+
+            def publish(self, repo, commit, required_files):
+                return commit
+
+        self._submit_review_change("rule-change-sup", SUPPORTED_CHANGE)
+        result = self._approve("rule-change-sup", provider=VerifyingProvider())
+        self.assertTrue(result.get("approved"), result)
+        release = self.fx.store.query_one(
+            "SELECT record_json FROM releases WHERE product_id='check-order-1' AND version='1.1.0'")
+        provenance = json.loads(release["record_json"])["provenance"]
+        self.assertTrue(provenance["remote_verified"])
+        self.assertEqual(provenance["verified_sha"], result["commit_sha"])
+        self.assertEqual(provenance["issue_url"], "https://issues.example.invalid/2")
 
     def test_rejection_leaves_active_policy_unchanged(self):
         result = reject_change(self.fx.store, "rule-change-1", "bob", "not safe")

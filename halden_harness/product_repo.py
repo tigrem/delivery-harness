@@ -76,17 +76,24 @@ class ProductRepository:
             subprocess.run(["git", "init", "--bare", "-q", str(path)],
                            check=True, capture_output=True, text=True)
 
-    def push(self, branch: str = "main") -> None:
+    def push(self, commit: str, branch: str = "main") -> None:
         if not self.remote:
             raise ProductRepositoryError("no product remote configured")
-        proc = self._git("push", "--quiet", self.remote, f"HEAD:refs/heads/{branch}", check=False)
+        if not commit:
+            raise ProductRepositoryError("no product commit to push")
+        # Push the exact intended commit, never a possibly-stale HEAD.
+        proc = self._git("push", "--quiet", self.remote, f"{commit}:refs/heads/{branch}",
+                         check=False)
         if proc.returncode != 0:
             raise ProductRepositoryError(
                 f"push to the product remote failed: {(proc.stderr or proc.stdout)[-500:]}")
 
     def verify_remote(self, commit: str, required_files: list[str],
-                      branch: str = "main") -> None:
-        """The remote branch must point at the exact commit and contain the files."""
+                      branch: str = "main") -> str:
+        """The remote branch must point at the exact commit and contain the files.
+
+        Returns the verified remote SHA.
+        """
         if not self.remote:
             raise ProductRepositoryError("no product remote configured")
         listing = self._git("ls-remote", self.remote, f"refs/heads/{branch}").stdout.split()
@@ -102,6 +109,7 @@ class ProductRepository:
         for name in required_files:
             if self._git("cat-file", "-e", f"{commit}:{name}", check=False).returncode != 0:
                 raise ProductRepositoryError(f"remote commit is missing {name}")
+        return remote_sha
 
     def ensure(self) -> Path:
         self.path.mkdir(parents=True, exist_ok=True)

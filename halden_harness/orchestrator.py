@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,16 @@ def _remote_identity(url: str) -> str:
     parts = [p for p in value.split("/")
              if p and p.lower() not in ("https", "http", "ssh", "git", "git@")]
     return "/".join(parts[-2:]).lower()
+
+
+@dataclass(frozen=True)
+class ProductRelease:
+    repo_url: str
+    commit: str
+    remote_verified: bool
+    verified_sha: str
+    issue_url: str
+    content_sha256: str
 
 
 def _resolve_product_remote(template: str, product_id: str) -> str:
@@ -236,14 +247,19 @@ class Orchestrator:
                                          title=f"{client_name} {product_id}")
             provider = self.product_provider or provider_for(repo)
             provider.ensure_repository(repo)
-            provider.create_issue(
+            issue_url = provider.create_issue(
                 repo, title=f"{client_name} {product_id} {version}",
                 body=f"Order: {order_id}\nVersion: {version}\n",
             )
-            verified = provider.publish(repo, commit,
-                                        ["desk.py", "checks.py", "policy.json", "README.md"])
-            digest = content_digest(files["desk.py"], files["policy.json"])
-            return repo.url, commit, bool(verified), digest
+            verified_sha = provider.publish(
+                repo, commit, ["desk.py", "checks.py", "policy.json", "README.md"])
+            return ProductRelease(
+                repo_url=repo.url, commit=commit,
+                remote_verified=bool(verified_sha),
+                verified_sha=str(verified_sha or ""),
+                issue_url=str(issue_url or ""),
+                content_sha256=content_digest(files["desk.py"], files["policy.json"]),
+            )
 
     def _process_new_order(self, order_id: str) -> None:
         row = self.store.get_order(order_id)
@@ -333,7 +349,7 @@ class Orchestrator:
                 "SELECT config_json FROM policies WHERE product_id=? AND version='1.0.0'",
                 (product_id,),
             )
-            repo_url, product_commit, remote_verified, artifact_digest = self._generate_product(
+            product_release = self._generate_product(
                 product_id=product_id, client_name=client_name or "client",
                 order_id=order_id, version="1.0.0", mold=mold,
                 policy_record=json.loads((policy_row or {}).get("config_json") or "{}"),
@@ -343,8 +359,8 @@ class Orchestrator:
             release = {
                 "version": "1.0.0",
                 "product_id": product_id,
-                "repo_url": repo_url,
-                "commit_sha": product_commit,
+                "repo_url": product_release.repo_url,
+                "commit_sha": product_release.commit,
                 "notes": ("Halden Trail refund desk: deterministic Decimal policy engine implementing "
                           "R1-R12, approval limit $250, $8 label fee, test mode only; built via discovery mold."),
             }
@@ -358,17 +374,18 @@ class Orchestrator:
                 **release,
                 "provenance": {
                     "product_identity": safe_product_name(client_name or "client"),
-                    "repo_url": repo_url,
-                    "commit_sha": product_commit,
+                    "repo_url": product_release.repo_url,
+                    "commit_sha": product_release.commit,
                     "order_id": order_id,
                     "version": "1.0.0",
                     "issue": f"issues/{safe_product_name(order_id)}-v1.0.0.md",
                     "checks": "passed",
-                    "remote_verified": remote_verified,
-                    "verified_sha": product_commit if remote_verified else None,
+                    "remote_verified": product_release.remote_verified,
+                    "verified_sha": product_release.verified_sha or None,
+                    "issue_url": product_release.issue_url,
                     "released_at": utc_now_iso(),
                     "activated": True,
-                    "content_sha256": artifact_digest,
+                    "content_sha256": product_release.content_sha256,
                 },
             }
             self.store.add_release(product_id, "1.0.0", order_id, run_id, seq, release_record)
@@ -611,7 +628,7 @@ class Orchestrator:
                         detail="change requires review; policy not activated or reported")
             return self.store.get_change_order(order_id)
         try:
-            _, product_commit, _, _ = self._generate_product(
+            product_release = self._generate_product(
                 product_id=product_id,
                 client_name=str(row.get("client_name") or "client"),
                 order_id=order_id, version=target_version, mold=mold_update,
@@ -626,7 +643,16 @@ class Orchestrator:
             self.store.audit("change_product_failed", {"error_type": type(e).__name__},
                              order_id=order_id, product_id=product_id)
             return None
-        self.store.update_change_order(order_id, commit_sha=product_commit)
+        self.store.update_change_order(order_id, commit_sha=product_release.commit)
+        self.store.audit("change_product_release",
+                         {"commit_sha": product_release.commit,
+                          "repo_url": product_release.repo_url,
+                          "issue_url": product_release.issue_url,
+                          "checks": "passed",
+                          "remote_verified": product_release.remote_verified,
+                          "verified_sha": product_release.verified_sha or None,
+                          "content_sha256": product_release.content_sha256},
+                         order_id=order_id, product_id=product_id)
         self.store.update_order(
             order_id, state="deploying", stage="change_candidate_prepared",
             note=(f"Candidate {target_version} prepared; {base_version} stays active until "
@@ -874,6 +900,13 @@ class Orchestrator:
             report_res = None
         product_repo_url = self._product_repo_url(product_id)
         product_commit = change.get("commit_sha") or ""
+        product_audit = self.store.query_one(
+            "SELECT data_json FROM audit WHERE order_id=? AND event='change_product_release' "
+            "ORDER BY id DESC LIMIT 1", (order_id,))
+        try:
+            product_meta = json.loads((product_audit or {}).get("data_json") or "{}")
+        except Exception:
+            product_meta = {}
         release = {
             "version": target, "product_id": product_id,
             "repo_url": product_repo_url,
@@ -885,13 +918,13 @@ class Orchestrator:
                 "order_id": order_id,
                 "version": target,
                 "issue": f"issues/{safe_product_name(order_id)}-v{target}.md",
+                "issue_url": str(product_meta.get("issue_url") or ""),
                 "checks": "passed",
-                # The change path does not persist the provider's verification
-                # result yet; it is reported as unknown rather than claimed.
-                "remote_verified": None,
-                "verified_sha": None,
+                "remote_verified": product_meta.get("remote_verified"),
+                "verified_sha": product_meta.get("verified_sha"),
                 "released_at": utc_now_iso(),
                 "activated": True,
+                "content_sha256": str(product_meta.get("content_sha256") or ""),
             },
             "notes": ("Holiday policy change: 45-day full-refund window for orders delivered "
                       "Nov 15-Dec 31, 10% late-return store-credit bonus after label fee, "

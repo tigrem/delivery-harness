@@ -155,6 +155,7 @@ def _release_candidate(store: Store, change: dict[str, Any], record: dict[str, A
             "product_identity": identity, "repo_url": repo.url, "commit_sha": commit,
             "order_id": order_id, "version": version,
             "issue": issue or f"issues/{safe_product_name(order_id)}-v{version}.md",
+            "issue_url": issue or "",
             "checks": "passed", "remote_verified": verified,
             "verified_sha": commit if verified else None,
             "released_at": utc_now_iso(), "activated": True,

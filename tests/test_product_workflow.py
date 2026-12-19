@@ -71,6 +71,8 @@ class ProductWorkflowTests(unittest.TestCase):
         self.assertEqual(provenance["checks"], "passed")
         self.assertFalse(provenance["remote_verified"])
         self.assertIsNone(provenance["verified_sha"])
+        self.assertEqual(provenance["issue_url"],
+                         "https://issues.example.invalid/harness/1")
         self.assertEqual([c[0] for c in self.fx.provider.calls],
                          ["ensure_repository", "create_issue", "publish"])
 
@@ -121,15 +123,35 @@ class ProductWorkflowTests(unittest.TestCase):
         repo.write_files(files)
         self.assertTrue(repo.run_checks()[0])
         commit = repo.record_version(order_id="o1", version="1.0.0", title="Demo")
-        repo.push()
-        repo.verify_remote(commit, ["desk.py", "checks.py", "policy.json"])
+        repo.push(commit)
+        self.assertEqual(
+            repo.verify_remote(commit, ["desk.py", "checks.py", "policy.json"]), commit)
 
         # A remote that moved past the release fails verification.
         repo.write_files({**files, "policy.json": '{"v": 2}\n'})
-        repo.record_version(order_id="o2", version="1.0.1", title="Demo")
-        repo.push()
+        newer = repo.record_version(order_id="o2", version="1.0.1", title="Demo")
+        repo.push(newer)
         with self.assertRaises(ProductRepositoryError):
             repo.verify_remote(commit, ["desk.py"])
+
+    def test_push_uses_the_intended_commit_not_head(self):
+        remote = self.fx.tmpdir / "remotes" / "exact.git"
+        repo = ProductRepository(self.products, "exact-product", remote=str(remote))
+        repo.ensure()
+        repo.ensure_remote()
+        files = generate_product(product_id="exact-product", client_name="Demo",
+                                 version="1.0.0", mold={}, policy_record={"client_rules": []})
+        repo.write_files(files)
+        self.assertTrue(repo.run_checks()[0])
+        first = repo.record_version(order_id="o1", version="1.0.0", title="Demo")
+        repo.write_files({**files, "policy.json": '{"v": 2}\n'})
+        second = repo.record_version(order_id="o2", version="1.0.1", title="Demo")
+        self.assertNotEqual(first, second)
+        repo.push(first)  # HEAD is now the second commit
+        remote_head = subprocess.run(
+            ["git", "--git-dir", str(remote), "rev-parse", "refs/heads/main"],
+            capture_output=True, text=True).stdout.strip()
+        self.assertEqual(remote_head, first)
 
     def test_concurrent_orders_for_one_client_share_one_lock(self):
         self._seed_product("seed-a", "order-a", "Shared Client")

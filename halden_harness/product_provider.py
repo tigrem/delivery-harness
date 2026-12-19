@@ -54,10 +54,9 @@ class LocalProvider:
         return ""
 
     def publish(self, repo: ProductRepository, commit: str,
-                required_files: list[str]) -> bool:
-        repo.push()
-        repo.verify_remote(commit, required_files)
-        return True
+                required_files: list[str]) -> str:
+        repo.push(commit)
+        return repo.verify_remote(commit, required_files)
 
 
 def _slug(url: str) -> str:
@@ -102,10 +101,9 @@ class GhCliProvider:
         return self._run("issue", "create", "-R", slug, "--title", title, "--body", body)
 
     def publish(self, repo: ProductRepository, commit: str,
-                required_files: list[str]) -> bool:
-        repo.push()
-        repo.verify_remote(commit, required_files)
-        return True
+                required_files: list[str]) -> str:
+        repo.push(commit)
+        return repo.verify_remote(commit, required_files)
 
 
 def provider_for(repo: ProductRepository) -> RepositoryProvider:
