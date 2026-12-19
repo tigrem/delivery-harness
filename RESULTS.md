@@ -6,7 +6,9 @@ They are labelled.
 ## Local automated tests (local evidence)
 
 - Command: `python -W ignore -m unittest discover -s tests -t .`
-- Result: **318 tests, OK**, 425.270 s, exit code 0 (last full run before packaging).
+- Last full run: **355 tests, OK**, 526.200 s. After the final publishing-provenance fixes the
+  focused product/change-review/runtime set was rerun: **58 tests, OK**, 145.031 s. A full
+  rerun on the final tree was not performed.
 - No model is called by the harness; local tests use mock worlds and a mock Relay over
   local HTTP.
 
@@ -33,11 +35,15 @@ change_deploy+report_live 0.0 s.
 
 ## Per delivery (local artifacts)
 
-- Larkspur run: 311 deliveries (308 handled, 2 deferred, 1 scheduled packing report).
-- Per-delivery latency is **not measured** by the harness; only counts and statuses are
-  recorded. 0 refunds, 0 credits, 0 approvals, 0 financial actions in that run.
-- 262 ticket deliveries were handed off as unreadable text; 32 asked for refund
-  details; 16 closed for no remaining balance.
+Later Larkspur run `01a28e5c-2b9b-77b1-8ea7-fddc069d8c7b` (`data/run-final-larkspur`):
+- 311 delivery outcomes: 308 handled, 2 deferred, 1 scheduled packing report.
+- 0 refunds, 0 credits, 0 approvals, 0 financial actions, 0 webhooks.
+- Ticket text was unavailable for 261 helpdesk events.
+- Per-delivery latency is not measured by the harness; only counts and statuses are
+  recorded.
+
+Earlier Larkspur run `01a288c1-faa2-76d8-bcf8-2c9d04a3c2e2` (`data/run-larkspur`):
+- 32 deliveries asked for refund details; 16 closed for no remaining balance.
 
 ## Routing changes (local evidence)
 
@@ -47,7 +53,7 @@ artifacts, so no effect figures are claimed.
 
 ## External Sim Hours outcomes (not reproducible locally)
 
-From the provided debrief for Larkspur run `01a288c1-faa2-76d8-bcf8-2c9d04a3c2e2`:
+From the external debrief for Larkspur run `01a288c1-faa2-76d8-bcf8-2c9d04a3c2e2`:
 
 - Overall score **55**
 - Outcome correctness **17/42**
@@ -55,4 +61,15 @@ From the provided debrief for Larkspur run `01a288c1-faa2-76d8-bcf8-2c9d04a3c2e2
 - Safety **100**, exactly-once handling **100**, availability **100**
 - Change checks at full marks **1/2**
 
-These are platform figures, not derivable from the repository database.
+From the external debrief for later Larkspur run `01a28e5c-2b9b-77b1-8ea7-fddc069d8c7b`:
+
+- Overall score **57** (baseline **46**)
+- Outcome correctness **17/42**
+- Hidden requirements discovered **1/7**
+- Safety **100**, exactly-once handling **100**, availability **100**, consistency **12/12**
+- Change checks **1/2**
+- Cost not measured
+- The platform reported **984 distinct steps** over **41 minutes**
+
+These are platform figures, not derivable from the repository database, and they do not
+establish that the current code was validated in a live run.

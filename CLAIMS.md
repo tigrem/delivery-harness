@@ -47,14 +47,17 @@ Each claim cites the file(s) that back it. Gaps are listed in the same entry.
    Gap: no documented tool maps an order to a subscription id, so most real requests
    will ask for the id; tested with fake world clients only.
 
-9. **Product repositories and commits are generated when configured.**
-   Backing: `product_gen.py`, `product_repo.py`, `orchestrator.py`,
-   `tests/test_product_workflow.py`.
-   Gap: they are local repositories only (no push or remote creation); pinned product
-   dispatch covers missing-item decisions only (spoiled-item and packing-cutoff
-   decisions are not wired); `RefundDesk` still owns approvals and all financial side
-   effects; and no recorded run has product-repository commits or live validation of
-   the current tree.
+9. **Product repositories and commits are generated when configured; one Larkspur product repository has been published.**
+   Backing: `product_gen.py`, `product_repo.py`, `product_provider.py`,
+   `orchestrator.py`, `tests/test_product_workflow.py`.
+   Verified externally (by the operator on GitHub, not from this environment):
+   `https://github.com/tigrem/Larkspur_Pantry` (private, `main`) at commit
+   `c9e2d9faaad4aa0009d65720af19292e173f0df9` for version 1.0.0.
+   Gap: that commit is not proven to be the commit used in either historical Sim Hours
+   run; hosted creation and push are not exercised by local tests; pinned dispatch covers
+   missing-item decisions only (spoiled-item and packing-cutoff decisions are not wired);
+   `RefundDesk` still owns approvals and all financial side effects; and no live
+   validation of the current tree exists.
 
 10. **Diagnostic mode is fail-closed and redacted.**
     Backing: `world.py` (`_call` allowlist), `store.py` (diagnostic redaction),
@@ -64,14 +67,17 @@ Each claim cites the file(s) that back it. Gaps are listed in the same entry.
 ## Known gaps
 
 - Pinned product dispatch is integrated for missing-item decisions only; spoiled-item and packing-cutoff product decisions remain unwired, and `RefundDesk` retains ownership of approvals and financial side effects. Release approval regenerates, checks, publishes and atomically activates the matching product version, but no live run has validated this tree, and the historical Larkspur results predate the integration.
-- No separate product repositories exist for the recorded runs; release commits are
-  harness commits.
+- The historical release rows cite harness commits. A separate Larkspur Pantry product
+  repository exists (`https://github.com/tigrem/Larkspur_Pantry`, commit
+  `c9e2d9faaad4aa0009d65720af19292e173f0df9`, verified on GitHub by the operator), but it
+  is not attributed to either historical Sim Hours run without evidence.
 - Larkspur's rules were never active in a live run; the recorded run predates them.
 - Photo verification, packing-cutoff writes and approval/webhook payload formats are
   unvalidated against the platform.
 - The real helpdesk ticket response shape and order-to-subscription mapping are unknown.
-- The external score (55; 17/42 outcomes; 0/7 discovery) comes from the Sim Hours
-  debrief, not the repository.
+- The external scores (55 for `01a288c1-faa2-76d8-bcf8-2c9d04a3c2e2`; 57 with 17/42
+  outcomes and 1/7 discovery for `01a28e5c-2b9b-77b1-8ea7-fddc069d8c7b`) come from the
+  Sim Hours debriefs, not the repository.
 - Run marking is a platform action.
 - Checks live in the same repository as the builders.
 - A stale background harness process wrote poll-error audit rows into the historical

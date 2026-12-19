@@ -1,11 +1,13 @@
 # Releases
 
-Every recorded release used the **harness repository** as `repo_url` and a commit of the
-harness itself as `commit_sha`. No separate product repository exists for any product, so
-the commits below are not product-repository commits and cannot satisfy the rubric gate
-that requires a product-repository commit. Times are the local `created_at` timestamps.
+The **historical** releases recorded below used the harness repository as `repo_url`
+and a commit of the harness itself as `commit_sha`. A separately published Larkspur
+Pantry product repository now exists (see below), but these rows are preserved as
+recorded and are not product-repository commits. Times are the local `created_at`
+timestamps.
 
 Harness repository: `https://github.com/tigrem/delivery-harness`
+Submission commit before these documentation changes: `e4fa3820dc5e215e40696b4f83cc45b4d4b7ea08`
 
 ## Halden Trail (`halden-order-1`)
 
@@ -31,7 +33,24 @@ separate runs against the same harness commit.
 Version 1.1.0 was reported live even though the change request
 (`artifacts/run-larkspur/molds/larkspur-order-1/change-larkspur-change-1.json`) was
 `{"recognized": false}` and the active policy was unchanged from 1.0.0 apart from the
-version. The current code holds such generic changes in `needs_review`.
+version. **This is not evidence that the requested Larkspur rules were activated in a
+live run.** The current code holds such generic changes in `needs_review`.
+
+## Independently published Larkspur Pantry product repository
+
+| Field | Value |
+|---|---|
+| Repository | `https://github.com/tigrem/Larkspur_Pantry` (private GitHub repository, default branch `main`) |
+| Version | 1.0.0 |
+| Product commit | `c9e2d9faaad4aa0009d65720af19292e173f0df9` |
+| Commit message | `Release 1.0.0: Larkspur Pantry larkspur-order-1 [order:larkspur-order-1 version:1.0.0]` |
+| Verified tracked files | `.gitignore`, `README.md`, `checks.py`, `desk.py`, `issues/larkspur-order-1-v1.0.0.md`, `policy.json` |
+
+The repository and commit were verified on GitHub by the operator; they were not verified
+from this environment, which has no network access to GitHub. **The commit is not proven
+to be the commit used in either historical Sim Hours run** (`01a288c1-faa2-76d8-bcf8-2c9d04a3c2e2`
+or `01a28e5c-2b9b-77b1-8ea7-fddc069d8c7b`); the historical rows above still cite harness
+commits and are preserved as historical evidence.
 
 ## Contract-check validation product (`check-order-1`)
 
