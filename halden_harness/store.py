@@ -86,6 +86,14 @@ CREATE TABLE IF NOT EXISTS financial_claims (
     created_at TEXT,
     updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS logical_decisions (
+    logical_key TEXT PRIMARY KEY,
+    product_id TEXT,
+    request_id TEXT,
+    policy_version TEXT,
+    result_json TEXT,
+    created_at TEXT
+);
 CREATE TABLE IF NOT EXISTS releases (
     product_id TEXT,
     version TEXT,
@@ -432,6 +440,23 @@ class Store:
                     ),
                 )
 
+    # Logical (cross-request-id) delivery decisions
+    def get_logical_decision(self, logical_key: str) -> dict[str, Any] | None:
+        return self.query_one("SELECT * FROM logical_decisions WHERE logical_key=?",
+                              (logical_key,))
+
+    def save_logical_decision(self, logical_key: str, product_id: str, request_id: str,
+                              policy_version: str, result: dict[str, Any]) -> None:
+        if self.diagnostic:
+            result = redact_payload(result)
+        self.execute(
+            "INSERT OR IGNORE INTO logical_decisions "
+            "(logical_key, product_id, request_id, policy_version, result_json, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (logical_key, product_id, request_id, policy_version, json_dumps(result),
+             utc_now_iso()),
+        )
+
     # Webhooks
     def record_webhook(self, webhook_id: str, event_type: str, logical_key: str, body: Any) -> bool:
         """Return True if newly inserted, False if already recorded."""
@@ -662,6 +687,9 @@ class Store:
             with self._connection() as c:
                 c.execute("UPDATE policies SET active=0 WHERE product_id=?", (product_id,))
                 c.execute("UPDATE policies SET active=1 WHERE product_id=? AND version=?", (product_id, version))
+
+    def deactivate_policy(self, product_id: str) -> None:
+        self.execute("UPDATE policies SET active=0 WHERE product_id=?", (product_id,))
 
     def active_policy(self, product_id: str) -> dict[str, Any] | None:
         return self.query_one(

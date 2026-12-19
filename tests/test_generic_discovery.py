@@ -8,6 +8,7 @@ from halden_harness.discovery import (
     GENERIC_MAX_QUESTIONS_PER_PERSON, GENERIC_MAX_TOTAL_QUESTIONS, run_discovery,
 )
 from halden_harness.store import Store
+from halden_harness.world import WorldTransientError
 
 
 class _FakeWorld:
@@ -136,7 +137,8 @@ class GenericDiscoveryTests(unittest.TestCase):
             "SELECT data_json FROM audit WHERE event='ask_person_failed'")
         self.assertIsNotNone(audit)
         self.assertIn("p1", audit["data_json"])
-        self.assertIn("persona unavailable", audit["data_json"])
+        self.assertIn("RuntimeError", audit["data_json"])
+        self.assertNotIn("persona unavailable", audit["data_json"])
 
     def test_statements_are_verbatim_with_provenance(self):
         world, mold = self._run([_person()], lambda pid, q, n: "Ask me about cutoffs.")
@@ -151,6 +153,45 @@ class GenericDiscoveryTests(unittest.TestCase):
         self.assertEqual(first["source"], "ask_person")
         self.assertEqual(first["tool"], "ask_person")
         self.assertEqual(mold["questions_asked"], len(mold["qa"]))
+
+    def test_explicit_rule_statement_becomes_candidate_only(self):
+        world, mold = self._run(
+            [_person(role="accounts")],
+            lambda pid, q, n: ("refunds for missing items over \u20ac20 need Aoife's approval "
+                               "in #accounts."),
+        )
+        self.assertEqual(mold["requirements"]["rules"], {})
+        candidates = mold["requirements"]["discovered_rule_candidates"]
+        kinds = {c["kind"] for c in candidates}
+        self.assertIn("missing_item_approval", kinds)
+        self.assertEqual(candidates[0]["source"], "discovery:p1")
+
+    def test_vague_reply_creates_no_rule_candidate(self):
+        _, mold = self._run([_person()], lambda pid, q, n: "We just want customers happy.")
+        self.assertEqual(mold["requirements"]["discovered_rule_candidates"], [])
+
+    def test_transient_ask_failure_is_recorded(self):
+        def replies(pid, question, n):
+            raise WorldTransientError("world down")
+
+        _, mold = self._run([_person()], replies)
+        failures = mold["requirements"]["discovery_failures"]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["persona_id"], "p1")
+        self.assertEqual(failures[0]["error_type"], "WorldTransientError")
+
+    def test_transient_failure_retries_once(self):
+        state = {"n": 0}
+
+        def replies(pid, question, n):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise WorldTransientError("world down")
+            return "All good."
+
+        world, mold = self._run([_person()], replies)
+        self.assertEqual(len(world.calls), 2)
+        self.assertEqual(mold["requirements"]["discovery_failures"], [])
 
     def test_halden_discovery_is_unchanged(self):
         people = [

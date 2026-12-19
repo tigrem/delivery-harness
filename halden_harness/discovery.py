@@ -4,10 +4,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .policy import PolicyConfig
+from .policy import PolicyConfig, extract_client_rules
 from .store import Store
-from .util import json_dumps, utc_now_iso
-from .world import WorldClient
+from .util import json_dumps, retry_backoff, sleep, utc_now_iso
+from .world import WorldClient, WorldTransientError
 
 
 HALDEN_QUESTIONS: dict[str, list[tuple[str, list[str]]]] = {
@@ -289,6 +289,8 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
     halden = is_halden_order(client_name, request_text, brief_text=view_text)
     qa: list[dict[str, Any]] = []
     discovered_statements: list[dict[str, Any]] = []
+    discovered_rule_candidates: list[dict[str, Any]] = []
+    discovery_failures: list[dict[str, Any]] = []
 
     # Public policy pages are part of the world's interface. They may be stale,
     # so they are recorded beside the people's answers, not trusted alone.
@@ -355,12 +357,28 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
                 if norm in asked:
                     continue
                 asked.add(norm)
-                try:
-                    reply = world.ask_person(pid, question[:500])
-                except Exception as e:
+                failure: Exception | None = None
+                reply = ""
+                for attempt in range(2):
+                    try:
+                        reply = world.ask_person(pid, question[:500])
+                        failure = None
+                        break
+                    except Exception as e:
+                        failure = e
+                        if attempt == 0 and isinstance(e, WorldTransientError):
+                            sleep(retry_backoff(1))
+                            continue
+                        break
+                if failure is not None:
                     reply = ""
-                    store.audit("ask_person_failed", {"persona": pid, "error": str(e)},
+                    store.audit("ask_person_failed",
+                                {"persona": pid, "error_type": type(failure).__name__},
                                 order_id=order_id, product_id=product_id)
+                    discovery_failures.append({
+                        "persona_id": pid, "question": question[:200],
+                        "error_type": type(failure).__name__,
+                    })
                 turns += 1
                 total_asked += 1
                 store.add_conversation(order_id, pid, name, question, reply)
@@ -370,6 +388,10 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
                            "tool": "ask_person", "turn": turns - 1, "trigger": trigger})
                 if not str(reply or "").strip():
                     continue
+                for candidate in extract_client_rules(str(reply),
+                                                      source=f"discovery:{pid}"):
+                    if candidate.to_dict() not in discovered_rule_candidates:
+                        discovered_rule_candidates.append(candidate.to_dict())
                 for follow, follow_trigger in _generic_followups(str(reply), role):
                     if turns + len(queue) >= GENERIC_MAX_QUESTIONS_PER_PERSON:
                         break
@@ -453,6 +475,8 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
                 "No client-specific product rules were established from the available answers.",
                 "The current build reuses the Halden refund engine and its policy defaults.",
             ],
+            "discovered_rule_candidates": discovered_rule_candidates,
+            "discovery_failures": discovery_failures,
             "engine_defaults": {
                 "policy": config.to_dict(),
                 "note": ("These are engine defaults, not requirements discovered from this client. "

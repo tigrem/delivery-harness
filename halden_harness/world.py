@@ -485,6 +485,7 @@ class WorldClient:
             raise WorldDiagnosticBlocked(
                 f"{tool}: blocked in diagnostic mode (not on the read-only allowlist)")
         started = time.monotonic()
+        deadline = started + max(0.1, float(max_elapsed))
         last_err: Exception | None = None
         try:
             actual_tool = self._resolve_tool(tool)
@@ -500,8 +501,13 @@ class WorldClient:
                 f"{tool} resolved to {actual_tool}: blocked in diagnostic mode")
         args = self._adapt_args(actual_tool, canonical)
         for attempt in range(1, max_attempts + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise last_err or WorldTransientError(f"{tool} exceeded its time budget")
+            attempt_timeout = min(float(getattr(self._mcp, "timeout", 10.0)), remaining)
             try:
-                res = self._mcp.call_tool(actual_tool, args, retry_transient=False)
+                res = self._mcp.call_tool(actual_tool, args, retry_transient=False,
+                                          timeout=attempt_timeout)
                 env_ok, env_val = _unwrap_envelope(res.payload)
                 if res.is_error:
                     if env_ok is False:
@@ -527,8 +533,9 @@ class WorldClient:
                 msg = redact(str(e), self._secrets())
                 if isinstance(e, McpTransientError) or isinstance(e, WorldTransientError) or _is_transient_text(msg):
                     last_err = WorldTransientError(msg)
-                    if attempt < max_attempts and (time.monotonic() - started) < max_elapsed:
-                        sleep(retry_backoff(attempt, base=0.25, cap=1.5))
+                    remaining = deadline - time.monotonic()
+                    if attempt < max_attempts and remaining > 0:
+                        sleep(min(retry_backoff(attempt, base=0.25, cap=1.5), remaining))
                         continue
                     raise last_err from e
                 raise WorldError(msg) from e

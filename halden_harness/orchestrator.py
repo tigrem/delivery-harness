@@ -225,7 +225,7 @@ class Orchestrator:
 
     def _generate_product(self, *, product_id: str, client_name: str, order_id: str,
                           version: str, mold: dict[str, Any], policy_record: dict[str, Any],
-                          expected_rule_kinds: list[str]) -> tuple[str, str]:
+                          expected_rule_kinds: list[str]) -> ProductRelease:
         """Generate, check and commit the product version; returns (repo_url, commit)."""
         repo = self._product_repository(product_id)
         if repo is None:
@@ -272,6 +272,9 @@ class Orchestrator:
         request_text = row.get("request_text") or ""
         self.store.audit("order_processing_started", {"kind": "new_product"}, order_id=order_id, product_id=product_id)
         world: WorldClient | None = None
+        previous_policy_version = ""
+        policy_activated = False
+        release_recorded = False
         try:
             t0 = time.monotonic()
             self.store.update_order(order_id, state="discovering", stage="discovery")
@@ -355,7 +358,10 @@ class Orchestrator:
                 policy_record=json.loads((policy_row or {}).get("config_json") or "{}"),
                 expected_rule_kinds=[],
             )
+            prior_policy = self.store.active_policy(product_id)
+            previous_policy_version = str(prior_policy["version"]) if prior_policy else ""
             self.store.activate_policy(product_id, "1.0.0")
+            policy_activated = True
             release = {
                 "version": "1.0.0",
                 "product_id": product_id,
@@ -389,6 +395,7 @@ class Orchestrator:
                 },
             }
             self.store.add_release(product_id, "1.0.0", order_id, run_id, seq, release_record)
+            release_recorded = True
             self.store.update_order(order_id, state="live", stage="live", release_version="1.0.0",
                                     note="Initial release live.")
             self._write_json(
@@ -403,6 +410,24 @@ class Orchestrator:
             self.store.audit("release_live", {"version": "1.0.0", "seq": seq},
                              order_id=order_id, product_id=product_id)
         except Exception as e:
+            if policy_activated and not release_recorded:
+                # A failed deployment must not leave an unreleased policy serving.
+                try:
+                    if previous_policy_version:
+                        self.store.activate_policy(product_id, previous_policy_version)
+                    else:
+                        self.store.deactivate_policy(product_id)
+                    self.store.audit(
+                        "policy_activation_rolled_back",
+                        {"restored_version": previous_policy_version or None},
+                        order_id=order_id, product_id=product_id,
+                    )
+                except Exception as rollback_error:
+                    self.store.audit(
+                        "policy_rollback_failed",
+                        {"error_type": type(rollback_error).__name__},
+                        order_id=order_id, product_id=product_id,
+                    )
             self.store.update_order(order_id, state="failed", note=str(e)[:500])
             self.store.audit("order_failed", {"error": str(e)}, order_id=order_id, product_id=product_id)
         finally:

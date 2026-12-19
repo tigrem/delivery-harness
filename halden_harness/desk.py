@@ -1250,6 +1250,19 @@ class RefundDesk:
         provenance = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
         return str(provenance.get("commit_sha") or record.get("commit_sha") or "")
 
+    def _logical_delivery_key(self, product_id: str, version: str, kind: str,
+                              payload: Any) -> str:
+        """Stable key for the same logical ticket across new transport request ids."""
+        if kind != "ticket.created":
+            return ""
+        ticket = extract_ticket(payload)
+        ticket_id = str(ticket.get("ticket_id") or "")
+        order_id = str(ticket.get("order_number") or "")
+        if not ticket_id and not order_id:
+            return ""
+        # Scoped by policy version so a release invalidates old decisions.
+        return stable_key("logical_delivery", product_id, version, kind, order_id, ticket_id)
+
     def handle_delivery(self, *, product_id: str, request_id: str, kind: str, virtual_now: str,
                         payload: Any) -> dict[str, Any]:
         self._log_shape(f"delivery:{kind}", payload, product_id)
@@ -1263,6 +1276,22 @@ class RefundDesk:
             }
         version, policy, client_profile, threshold_source, client_rules = active
         served_commit = self._release_commit(product_id, version)
+        logical_key = self._logical_delivery_key(product_id, version, kind, payload)
+        if logical_key:
+            prior = self.store.get_logical_decision(logical_key)
+            if prior and str(prior.get("policy_version") or "") == version:
+                try:
+                    cached = json.loads(prior.get("result_json") or "{}")
+                except Exception:
+                    cached = {}
+                if cached.get("status") in ("handled", "rejected"):
+                    cached["redelivery_reused"] = True
+                    self.store.audit(
+                        "delivery_redelivery_reused",
+                        {"request_id": request_id, "prior_request_id": prior.get("request_id")},
+                        product_id=product_id,
+                    )
+                    return cached
         if kind != "ticket.created":
             if kind == "schedule.packing_report":
                 result = self._handle_packing_report(
@@ -1331,6 +1360,8 @@ class RefundDesk:
                                       "version": version, "commit": served_commit,
                                       "summary": result.get("summary")},
                          product_id=product_id)
+        if logical_key and result.get("status") in ("handled", "rejected"):
+            self.store.save_logical_decision(logical_key, product_id, request_id, version, result)
         return result
 
     def _handle_ticket(self, world: WorldClient, *, product_id: str, version: str, policy: PolicyConfig,
