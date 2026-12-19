@@ -15,6 +15,8 @@ from .policy import (
     Decision, MISSING_ITEM_APPROVAL, Order, PolicyConfig, SPOILED_ITEM_PHOTO_CARD_REFUND,
     analyze_order_request, find_client_rule, fmt_money, normalize_order,
 )
+from .product_repo import ProductRepository, canonical_product_slug
+from .product_runtime import ProductRuntimeError, invoke_decide, load_pinned_product
 from .store import Store
 from .util import D, fmt_amount, json_dumps, money, stable_key, utc_now_iso
 from .world import (
@@ -984,14 +986,21 @@ def _action_line(action_key: str) -> str:
     return str(action_key or "").rsplit("|", 1)[-1]
 
 
+def _empty_product_attribution() -> dict[str, Any]:
+    return {"product_artifact_validated": False, "product_artifact_loaded": False,
+            "product_entry_invoked": False, "product_decision_valid": False,
+            "product_commit": "", "product_rule_id": ""}
+
+
 class RefundDesk:
     """Halden Trail refund desk app: policy decisions, world actions, approvals."""
 
     def __init__(self, store: Store, artifacts_dir: Path | None = None, *,
-                 diagnostic: bool = False):
+                 diagnostic: bool = False, product_repos_dir: Path | None = None):
         self.store = store
         self.artifacts_dir = artifacts_dir
         self.diagnostic = diagnostic
+        self.product_repos_dir = product_repos_dir
 
     # ---------- world/policy helpers ----------
     def _world_for_product(self, product_id: str) -> WorldClient:
@@ -1226,6 +1235,21 @@ class RefundDesk:
         world.helpdesk_set_status(ticket_id, status, key)
 
     # ---------- delivery entrypoint ----------
+    def _release_commit(self, product_id: str, version: str) -> str:
+        """The product commit recorded for a served release, or ""."""
+        row = self.store.query_one(
+            "SELECT record_json FROM releases WHERE product_id=? AND version=?",
+            (product_id, version),
+        )
+        if not row:
+            return ""
+        try:
+            record = json.loads(row.get("record_json") or "{}")
+        except Exception:
+            return ""
+        provenance = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
+        return str(provenance.get("commit_sha") or record.get("commit_sha") or "")
+
     def handle_delivery(self, *, product_id: str, request_id: str, kind: str, virtual_now: str,
                         payload: Any) -> dict[str, Any]:
         self._log_shape(f"delivery:{kind}", payload, product_id)
@@ -1234,24 +1258,29 @@ class RefundDesk:
             return {
                 "request_id": request_id,
                 "status": "rejected",
+                "served_by_commit": "",
                 "summary": "No live policy version is deployed for this product.",
             }
         version, policy, client_profile, threshold_source, client_rules = active
+        served_commit = self._release_commit(product_id, version)
         if kind != "ticket.created":
             if kind == "schedule.packing_report":
-                return self._handle_packing_report(
+                result = self._handle_packing_report(
                     product_id=product_id, version=version, payload=payload,
                     request_id=request_id,
                 )
+                result.setdefault("served_by_version", version)
+                result.setdefault("served_by_commit", served_commit)
+                return result
             # Non-ticket deliveries (scheduled work) are acknowledged without money movement.
             summary = f"Accepted {kind} under release {version}; no customer money action required."
             self._audit_artifact("deliveries.jsonl", {
                 "request_id": request_id, "product_id": product_id, "kind": kind,
                 "virtual_now": virtual_now, "status": "handled", "served_by_version": version,
-                "summary": summary, "time": utc_now_iso(),
+                "served_by_commit": served_commit, "summary": summary, "time": utc_now_iso(),
             })
             return {"request_id": request_id, "status": "handled", "served_by_version": version,
-                    "summary": _truncate(summary)}
+                    "served_by_commit": served_commit, "summary": _truncate(summary)}
 
         try:
             world = self._world_for_product(product_id)
@@ -1290,14 +1319,17 @@ class RefundDesk:
             except Exception:
                 pass
         result["served_by_version"] = version
+        result["served_by_commit"] = served_commit
         result["summary"] = _truncate(str(result.get("summary") or ""))
         self._audit_artifact("deliveries.jsonl", {
             "request_id": request_id, "product_id": product_id, "kind": kind,
             "virtual_now": virtual_now, "status": result.get("status"),
-            "served_by_version": version, "summary": result.get("summary"), "time": utc_now_iso(),
+            "served_by_version": version, "served_by_commit": served_commit,
+            "summary": result.get("summary"), "time": utc_now_iso(),
         })
         self.store.audit("delivery", {"request_id": request_id, "status": result.get("status"),
-                                      "version": version, "summary": result.get("summary")},
+                                      "version": version, "commit": served_commit,
+                                      "summary": result.get("summary")},
                          product_id=product_id)
         return result
 
@@ -1676,6 +1708,85 @@ class RefundDesk:
         return {"request_id": "", "status": "handled", "served_by_version": version,
                 "summary": _truncate(summary)}
 
+    def _dispatch_missing_item(self, *, product_id: str, version: str, amount: Decimal,
+                               currency: str, client_rules: list[dict[str, Any]]
+                               ) -> tuple[Any, dict[str, Any]]:
+        """Invoke the pinned product decision when it can be verified.
+
+        Load failures leave attribution false; an invoked-but-invalid decision
+        is reported so the caller can fail closed.
+        """
+        attribution = _empty_product_attribution()
+        if not self.product_repos_dir:
+            return None, attribution
+        try:
+            row = self.store.query_one(
+                "SELECT record_json FROM releases WHERE product_id=? AND version=?",
+                (product_id, version))
+            if not row:
+                raise ProductRuntimeError("no release record for the served version")
+            record = json.loads(row.get("record_json") or "{}")
+            provenance = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
+            identity = str(provenance.get("product_identity") or "")
+            commit = str(provenance.get("commit_sha") or "")
+            digest = str(provenance.get("content_sha256") or "")
+            if not identity or not commit or not digest:
+                raise ProductRuntimeError("release provenance is incomplete")
+            if identity != canonical_product_slug(self.store, product_id):
+                raise ProductRuntimeError("release identity does not match the served product")
+            policy_row = self.store.query_one(
+                "SELECT config_json FROM policies WHERE product_id=? AND version=?",
+                (product_id, version))
+            stored_rules = json.loads(
+                (policy_row or {}).get("config_json") or "{}").get("client_rules") or []
+            repo = ProductRepository(self.product_repos_dir, identity)
+            pinned = load_pinned_product(
+                repo, version=version, commit=commit, identity=identity,
+                expected_rules=stored_rules if isinstance(stored_rules, list) else [],
+                expected_digest=digest,
+                cache_root=self.store.db_path.parent / "product-runtime",
+            )
+        except Exception as e:
+            self.store.audit("product_dispatch_failed",
+                             {"stage": "load", "error_type": type(e).__name__},
+                             product_id=product_id)
+            return None, attribution
+        attribution["product_artifact_validated"] = True
+        attribution["product_artifact_loaded"] = True
+        attribution["product_commit"] = pinned.commit
+        attempt = invoke_decide(pinned, {
+            "kind": "missing_item", "amount": format(amount, "f"),
+            "currency": currency, "product_id": product_id,
+            "policy_version": version,
+        })
+        attribution["product_entry_invoked"] = attempt.invoked
+        if attempt.decision is None:
+            self.store.audit("product_dispatch_failed",
+                             {"stage": "decision_invalid" if attempt.invoked else "invoke",
+                              "error_type": attempt.error[:80],
+                              "product_commit": pinned.commit},
+                             product_id=product_id)
+            return None, attribution
+        decision = attempt.decision
+        rule = find_client_rule(client_rules, MISSING_ITEM_APPROVAL)
+        if rule is None or decision.rule_id != rule.rule_id:
+            self.store.audit("product_dispatch_failed",
+                             {"stage": "decision", "error_type": "rule_mismatch",
+                              "product_commit": pinned.commit},
+                             product_id=product_id)
+            return None, attribution
+        if decision.approval_required is True:
+            trusted_channel = str(rule.approval_channel)
+            if str(decision.approval_channel or "") != trusted_channel:
+                self.store.audit("product_dispatch_failed",
+                                 {"stage": "decision", "error_type": "channel_mismatch",
+                                  "product_commit": pinned.commit},
+                                 product_id=product_id)
+                return None, attribution
+        attribution["product_decision_valid"] = True
+        attribution["product_rule_id"] = decision.rule_id
+        return decision, attribution
+
     def _handle_missing_item(self, world: WorldClient, *, product_id: str, version: str,
                              order: Order, ticket_id: str, customer_email: str,
                              customer_id: str, text: str, virtual_now: str,
@@ -1707,20 +1818,61 @@ class RefundDesk:
                 summary=("Missing-item amount or currency could not be established; asked the "
                          "customer; no money moved."),
             )
-        if amount <= rule.threshold:
-            return self._minimal_stop(
-                world, product_id=product_id, version=version, ticket_id=ticket_id,
-                action_tag="missing_item_review",
-                reply=("Thanks for reporting a missing item. A member of our team will review the "
-                       "details and follow up with you."),
-                note=(f"Missing-item claim of {fmt_amount(amount, rule.currency)} is at or "
-                      f"below the {fmt_amount(rule.threshold, rule.currency)} approval "
-                      "threshold; no approval rule applies and no refund eligibility is established; "
-                      "handed to team."),
-                status="with_person",
-                summary=("Missing-item claim at or below the approval threshold; no approval "
-                         "requested and no money moved; handed to a person."),
+        attribution = _empty_product_attribution()
+        if self.product_repos_dir:
+            product, attribution = self._dispatch_missing_item(
+                product_id=product_id, version=version, amount=amount, currency=currency,
+                client_rules=client_rules,
             )
+            if not attribution["product_decision_valid"]:
+                invalid = attribution["product_entry_invoked"]
+                return {**self._minimal_stop(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                    action_tag=("missing_item_product_invalid" if invalid
+                                else "missing_item_product_unavailable"),
+                    reply=("Thanks for reporting a missing item. A member of our team will review it "
+                           "and follow up with you."),
+                    note=("Pinned product decision was invalid; no money moved; handed to team."
+                          if invalid else
+                          "Pinned product release could not be validated; no money moved; handed to team."),
+                    status="with_person",
+                    summary=(("Missing-item product decision was invalid; handed to a person; "
+                              "no money moved.") if invalid else
+                             ("Missing-item product release could not be validated; handed to a person; "
+                              "no money moved.")),
+                ), **attribution}
+            if product.approval_required is not True:
+                return {**self._minimal_stop(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                    action_tag="missing_item_product_no_approval",
+                    reply=("Thanks for reporting a missing item. A member of our team will review "
+                           "the details and follow up with you."),
+                    note=("Pinned product decision did not require approval; no money moved; "
+                          "handed to team."),
+                    status="with_person",
+                    summary=("Missing-item product decision did not authorize an approval; "
+                             "handed to a person; no money moved."),
+                ), **attribution}
+            approval_channel = str(product.approval_channel)
+        else:
+            # Documented legacy compatibility: no pinned product is configured.
+            self.store.audit("product_dispatch_skipped", {"reason": "not_configured"},
+                             product_id=product_id)
+            if amount <= rule.threshold:
+                return {**self._minimal_stop(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                    action_tag="missing_item_review",
+                    reply=("Thanks for reporting a missing item. A member of our team will review the "
+                           "details and follow up with you."),
+                    note=(f"Missing-item claim of {fmt_amount(amount, rule.currency)} is at or "
+                          f"below the {fmt_amount(rule.threshold, rule.currency)} approval "
+                          "threshold; no approval rule applies and no refund eligibility is established; "
+                          "handed to team."),
+                    status="with_person",
+                    summary=("Missing-item claim at or below the approval threshold; no approval "
+                             "requested and no money moved; handed to a person."),
+                ), **attribution}
+            approval_channel = rule.approval_channel
         order_id = order.order_id
         line_id = order.lines[0].line_id if order.lines else order_id
         ctx = {
@@ -1736,14 +1888,15 @@ class RefundDesk:
             "currency": rule.currency, "currency_symbol": rule.currency_symbol,
             "skip_label": True,
         }
-        return self._request_approval(
+        result = self._request_approval(
             world, ctx=ctx,
             summary_text=(
                 f"Missing-item refund of {fmt_amount(amount, rule.currency)} for order "
-                f"{order_id} / ticket {ticket_id} requires approval in {rule.approval_channel}."
+                f"{order_id} / ticket {ticket_id} requires approval in {approval_channel}."
             ),
-            request_id=request_id, virtual_now=virtual_now, channel=rule.approval_channel,
+            request_id=request_id, virtual_now=virtual_now, channel=approval_channel,
         )
+        return {**result, **attribution}
 
     def _handle_spoiled_item(self, world: WorldClient, *, product_id: str, version: str,
                              ticket_id: str) -> dict[str, Any]:

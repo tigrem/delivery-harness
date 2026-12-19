@@ -13,6 +13,8 @@ import json
 from decimal import Decimal
 from pathlib import Path
 
+CONTRACT_VERSION = "1"
+
 HERE = Path(__file__).resolve().parent
 POLICY = json.loads((HERE / "policy.json").read_text(encoding="utf-8"))
 RULES = {r["kind"]: r for r in POLICY.get("client_rules", []) if isinstance(r, dict)}
@@ -62,6 +64,30 @@ def packing_cutoff():
             "time": details.get("time"), "applied_to_world": False}
 
 
+DECISION_CONTRACT_VERSION = "1"
+
+
+def decide(request):
+    """Pure decision entry: reads policy, returns metadata only, never acts.
+
+    request: {"kind": "missing_item", "amount": "25.00", "currency": "EUR",
+              "product_id": "...", "policy_version": "..."}
+    """
+    request = request or {}
+    if request.get("kind") != "missing_item":
+        return {"contract_version": DECISION_CONTRACT_VERSION,
+                "error": "unsupported decision kind"}
+    decision = missing_item_decision(request.get("amount"), request.get("currency"))
+    rule = RULES.get("missing_item_approval") or {}
+    return {
+        "contract_version": DECISION_CONTRACT_VERSION,
+        "rule_id": str(rule.get("rule_id") or ""),
+        "approval_required": decision.get("approval_required"),
+        "approval_channel": decision.get("channel"),
+        "reason": str(decision.get("reason") or "")[:300],
+    }
+
+
 def evaluate(event):
     event = event or {}
     kind = event.get("kind")
@@ -91,7 +117,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from desk import RULES, evaluate
+from desk import DECISION_CONTRACT_VERSION, RULES, decide, evaluate
 
 EXPECTED = __EXPECTED__
 
@@ -119,6 +145,11 @@ if "missing_item_approval" in RULES:
     other = "USD" if str(currency).upper() != "USD" else "EUR"
     wrong = evaluate({"kind": "missing_item", "amount": str(threshold + 1), "currency": other})
     check("currency mismatch is not approved", wrong.get("approval_required") is None, wrong)
+    decided = decide({"kind": "missing_item", "amount": str(threshold + 1), "currency": currency})
+    check("decide returns the versioned contract",
+          decided.get("contract_version") == DECISION_CONTRACT_VERSION, decided)
+    check("decide keeps the client channel",
+          decided.get("approval_channel") == rule.get("approval_channel"), decided)
 
 if "spoiled_item_photo_card_refund" in RULES:
     check("unverified photo hands off",

@@ -10,8 +10,27 @@ class ProductRepositoryError(RuntimeError):
     pass
 
 
-def _safe(name: str) -> str:
+def safe_product_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name or "")) or "product"
+
+
+_safe = safe_product_name
+
+
+def canonical_product_slug(store, product_id: str) -> str:
+    """The one canonical identity recorded for a product, or a fail-closed error."""
+    rows = store.query_all(
+        "SELECT DISTINCT client_name FROM orders "
+        "WHERE product_id=? AND client_name IS NOT NULL AND client_name<>''",
+        (product_id,),
+    )
+    names = sorted({str(r["client_name"]).strip() for r in rows
+                    if str(r["client_name"]).strip()})
+    if len(names) != 1:
+        raise ProductRepositoryError(
+            f"cannot resolve a stable product identity for {product_id!r} "
+            f"(client names: {names or 'none'})")
+    return safe_product_name(names[0])
 
 
 class ProductRepository:
@@ -33,6 +52,56 @@ class ProductRepository:
     def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         return subprocess.run(["git", *args], cwd=str(self.path), text=True,
                               capture_output=True, check=check)
+
+    def local_remote_path(self) -> Path | None:
+        """The remote as a local path when it is one, else None (hosted remote)."""
+        value = (self.remote or "").strip()
+        if not value:
+            return None
+        if value.startswith("file://"):
+            value = value[len("file://"):]
+        if re.match(r"^[A-Za-z]:[\\/]", value) or value.startswith(("/", "\\", ".", "~")):
+            return Path(value).expanduser()
+        return None
+
+    def ensure_remote(self) -> None:
+        """Create a missing local bare remote; a hosted remote must already exist."""
+        if not self.remote:
+            raise ProductRepositoryError("no product remote configured")
+        path = self.local_remote_path()
+        if path is None:
+            return
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "--bare", "-q", str(path)],
+                           check=True, capture_output=True, text=True)
+
+    def push(self, branch: str = "main") -> None:
+        if not self.remote:
+            raise ProductRepositoryError("no product remote configured")
+        proc = self._git("push", "--quiet", self.remote, f"HEAD:refs/heads/{branch}", check=False)
+        if proc.returncode != 0:
+            raise ProductRepositoryError(
+                f"push to the product remote failed: {(proc.stderr or proc.stdout)[-500:]}")
+
+    def verify_remote(self, commit: str, required_files: list[str],
+                      branch: str = "main") -> None:
+        """The remote branch must point at the exact commit and contain the files."""
+        if not self.remote:
+            raise ProductRepositoryError("no product remote configured")
+        listing = self._git("ls-remote", self.remote, f"refs/heads/{branch}").stdout.split()
+        remote_sha = listing[0] if listing else ""
+        if remote_sha != commit:
+            raise ProductRepositoryError(
+                f"remote branch {branch} is {remote_sha or 'missing'}, expected {commit}")
+        self._git("fetch", "--quiet", self.remote, branch)
+        fetched = self._git("rev-parse", "FETCH_HEAD").stdout.strip()
+        if fetched != commit:
+            raise ProductRepositoryError(
+                f"fetched commit {fetched or 'missing'} does not match {commit}")
+        for name in required_files:
+            if self._git("cat-file", "-e", f"{commit}:{name}", check=False).returncode != 0:
+                raise ProductRepositoryError(f"remote commit is missing {name}")
 
     def ensure(self) -> Path:
         self.path.mkdir(parents=True, exist_ok=True)

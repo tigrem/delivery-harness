@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 from halden_harness.orchestrator import Orchestrator, _git_sha
 from halden_harness.product_gen import generate_product
+from halden_harness.product_provider import GhCliProvider, ProductProviderError
 from halden_harness.product_repo import ProductRepository, ProductRepositoryError
 from halden_harness.store import Store
 from halden_harness.world import WorldClient
@@ -51,8 +53,7 @@ class ProductWorkflowTests(unittest.TestCase):
     def test_release_references_product_repository_commit(self):
         self.fx.submit_new_halden()
         self.fx.wait_order("order-halden-1")
-        repo = ProductRepository(self.products, "order-halden-1",
-                                 remote=self.fx.orch.product_git_remote)
+        repo = self.fx.orch._product_repository("order-halden-1")
         self.assertTrue(repo.head())
         self.assertNotEqual(repo.head(), _git_sha())  # never the harness HEAD
         self.assertTrue((repo.path / "desk.py").exists())
@@ -62,6 +63,238 @@ class ProductWorkflowTests(unittest.TestCase):
                               "order-halden-1-1.0.0.json").read_text(encoding="utf-8"))
         self.assertEqual(release["release"]["repo_url"], repo.url)
         self.assertEqual(release["release"]["commit_sha"], repo.head())
+        provenance = release["release"]["provenance"]
+        self.assertEqual(provenance["product_identity"], "Halden_Trail")
+        self.assertEqual(provenance["commit_sha"], repo.head())
+        self.assertEqual(provenance["order_id"], "order-halden-1")
+        self.assertEqual(provenance["version"], "1.0.0")
+        self.assertEqual(provenance["checks"], "passed")
+        self.assertFalse(provenance["remote_verified"])
+        self.assertIsNone(provenance["verified_sha"])
+        self.assertEqual([c[0] for c in self.fx.provider.calls],
+                         ["ensure_repository", "create_issue", "publish"])
+
+    def test_delivery_records_served_version_and_commit(self):
+        self.fx.submit_new_halden()
+        self.fx.wait_order("order-halden-1")
+        repo = self.fx.orch._product_repository("order-halden-1")
+        self.fx.world_state.add_order({
+            "order_id": "ORD-AUD", "customer_email": "aud@example.com", "gift": False,
+            "delivery_date": "2026-12-01", "shipping_fee": "0", "open_dispute": False,
+            "lines": [{"line_id": "L1", "name": "Rain jacket", "price_paid": "180"}],
+        })
+        self.fx.add_ticket("T-AUD", "aud@example.com", "ORD-AUD", "Unused, refund please.",
+                           order_number="ORD-AUD")
+        r = self.fx.deliver_ticket("req-aud", "T-AUD")
+        self.assertEqual(r["served_by_version"], "1.0.0")
+        self.assertEqual(r["served_by_commit"], repo.head())
+        stored = self.fx.store.query_one(
+            "SELECT result_json FROM deliveries WHERE request_id='req-aud'")
+        self.assertEqual(json.loads(stored["result_json"])["served_by_commit"], repo.head())
+
+    def test_publish_failure_prevents_release(self):
+        with patch.object(self.fx.provider, "publish", side_effect=RuntimeError("push failed")):
+            self.fx.submit_new_halden()
+            self.fx.wait_order("order-halden-1", "failed")
+        self.assertEqual(self.fx.world_state.releases, [])
+        self.assertIsNone(self.fx.store.query_one(
+            "SELECT 1 FROM releases WHERE product_id='order-halden-1'"))
+
+    def test_repository_creation_failure_prevents_release(self):
+        with patch.object(self.fx.provider, "ensure_repository",
+                          side_effect=RuntimeError("no permission")):
+            self.fx.submit_new_halden()
+            self.fx.wait_order("order-halden-1", "failed")
+        self.assertEqual(self.fx.world_state.releases, [])
+        self.assertIsNone(self.fx.store.query_one(
+            "SELECT 1 FROM releases WHERE product_id='order-halden-1'"))
+
+    def test_real_git_push_and_remote_verification(self):
+        remote = self.fx.tmpdir / "remotes" / "push-product.git"
+        repo = ProductRepository(self.products, "push-product", remote=str(remote))
+        repo.ensure()
+        repo.ensure_remote()
+        repo.ensure_remote()  # idempotent
+        self.assertTrue(remote.exists())
+        files = generate_product(product_id="push-product", client_name="Demo",
+                                 version="1.0.0", mold={}, policy_record={"client_rules": []})
+        repo.write_files(files)
+        self.assertTrue(repo.run_checks()[0])
+        commit = repo.record_version(order_id="o1", version="1.0.0", title="Demo")
+        repo.push()
+        repo.verify_remote(commit, ["desk.py", "checks.py", "policy.json"])
+
+        # A remote that moved past the release fails verification.
+        repo.write_files({**files, "policy.json": '{"v": 2}\n'})
+        repo.record_version(order_id="o2", version="1.0.1", title="Demo")
+        repo.push()
+        with self.assertRaises(ProductRepositoryError):
+            repo.verify_remote(commit, ["desk.py"])
+
+    def test_concurrent_orders_for_one_client_share_one_lock(self):
+        self._seed_product("seed-a", "order-a", "Shared Client")
+        self._seed_product("seed-b", "order-b", "Shared Client")
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+
+        def worker(product_id: str, marker: str) -> None:
+            barrier.wait(timeout=5)
+            try:
+                self.fx.orch._generate_product(
+                    product_id=product_id, client_name="Shared Client", order_id=product_id,
+                    version="1.0.0", mold={},
+                    policy_record={"client_rules": [], "marker": marker},
+                    expected_rule_kinds=[])
+                results.append("ok")
+            except Exception:
+                results.append("error")
+
+        threads = [threading.Thread(target=worker, args=(pid, pid))
+                   for pid in ("order-a", "order-b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        # Both orders share one repository; each commit must contain only its
+        # own order's content (the shared identity lock prevents interleaving).
+        self.assertEqual(sorted(results), ["ok", "ok"])
+        repo = self.fx.orch._product_repository("order-a")
+        self.assertEqual(repo.commit_count(), 2)
+        log = subprocess.run(["git", "log", "--format=%H %s"], cwd=repo.path,
+                             capture_output=True, text=True).stdout.splitlines()
+        for entry in log:
+            sha, subject = entry.split(" ", 1)
+            order = "order-a" if "order-a" in subject else "order-b"
+            policy_text = subprocess.run(["git", "show", f"{sha}:policy.json"],
+                                         cwd=repo.path, capture_output=True, text=True).stdout
+            self.assertEqual(json.loads(policy_text)["marker"], order, entry)
+        self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=repo.path,
+                                        capture_output=True, text=True).stdout.strip(), "")
+
+    def test_gh_provider_requires_cli(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("halden_harness.product_provider.shutil.which", return_value=None), \
+                patch.dict(os.environ, {"ProgramFiles": tmp}, clear=False):
+            with self.assertRaises(ProductProviderError):
+                GhCliProvider()
+
+    def test_gh_provider_uses_windows_install_path_when_not_on_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "GitHub CLI" / "gh.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("", encoding="utf-8")
+            with patch("halden_harness.product_provider.shutil.which", return_value=None), \
+                    patch.dict(os.environ, {"ProgramFiles": tmp}, clear=False), \
+                    patch("halden_harness.product_provider.os.name", "nt"):
+                provider = GhCliProvider()
+        self.assertEqual(provider.gh, str(exe))
+
+    def _gh_provider(self, calls: list, *, view_rc: int = 0, create_rc: int = 0,
+                     issue_rc: int = 0, stderr: str = "") -> GhCliProvider:
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if args[1:3] == ["repo", "view"]:
+                return subprocess.CompletedProcess(args, view_rc, "", "")
+            if args[1:3] == ["repo", "create"]:
+                return subprocess.CompletedProcess(args, create_rc, "", stderr)
+            if args[1:3] == ["issue", "create"]:
+                out = "https://github.com/example/repo/issues/1" if issue_rc == 0 else ""
+                return subprocess.CompletedProcess(args, issue_rc, out, stderr)
+            return subprocess.CompletedProcess(args, 1, "", "unexpected")
+        for p in (patch("halden_harness.product_provider.shutil.which", return_value="gh"),
+                  patch("halden_harness.product_provider.subprocess.run", side_effect=fake_run)):
+            p.start()
+            self.addCleanup(p.stop)
+        return GhCliProvider()
+
+    def test_gh_provider_reuses_existing_repository(self):
+        calls: list = []
+        provider = self._gh_provider(calls, view_rc=0)
+        repo = ProductRepository(self.products, "gh-product",
+                                 remote="https://github.com/example/gh-product.git")
+        provider.ensure_repository(repo)
+        self.assertFalse(any(c[1:3] == ["repo", "create"] for c in calls))
+
+    def test_gh_provider_creates_missing_repository(self):
+        calls: list = []
+        provider = self._gh_provider(calls, view_rc=1)
+        repo = ProductRepository(self.products, "gh-product",
+                                 remote="https://github.com/example/gh-product.git")
+        provider.ensure_repository(repo)
+        self.assertTrue(any(c[1:3] == ["repo", "create"]
+                            and "example/gh-product" in c for c in calls))
+
+    def test_gh_provider_issue_creation(self):
+        calls: list = []
+        provider = self._gh_provider(calls)
+        repo = ProductRepository(self.products, "gh-product",
+                                 remote="https://github.com/example/gh-product.git")
+        url = provider.create_issue(repo, title="T", body="B")
+        self.assertEqual(url, "https://github.com/example/repo/issues/1")
+        self.assertTrue(any(c[1:3] == ["issue", "create"] for c in calls))
+
+    def test_gh_provider_error_redacts_tokens(self):
+        calls: list = []
+        provider = self._gh_provider(calls, view_rc=1, create_rc=1,
+                                     stderr="denied for ghp_ABCDEFGHIJKLMNOPQRST")
+        repo = ProductRepository(self.products, "gh-product",
+                                 remote="https://github.com/example/gh-product.git")
+        with self.assertRaises(ProductProviderError) as caught:
+            provider.ensure_repository(repo)
+        self.assertNotIn("ghp_ABCDEFGHIJKLMNOPQRST", str(caught.exception))
+        self.assertIn("[redacted]", str(caught.exception))
+
+    def _seed_product(self, order_id: str, product_id: str, client_name: str) -> None:
+        self.fx.store.create_order({
+            "order_id": order_id, "run_id": "run-seed", "kind": "new_product",
+            "product_id": product_id, "client_name": client_name,
+            "request_text": "seed", "world": {}, "virtual_now": "2026-01-01T00:00:00Z",
+        }, {"accepted": True})
+
+    def test_product_remote_template_resolves_distinct_urls(self):
+        self._seed_product("seed-h", "halden-order-1", "Halden Trail")
+        self._seed_product("seed-l", "larkspur-order-1", "Larkspur Pantry")
+        self.fx.orch.product_git_remote = "https://products.example.invalid/{product_id}"
+        halden = self.fx.orch._product_repository("halden-order-1")
+        larkspur = self.fx.orch._product_repository("larkspur-order-1")
+        self.assertNotEqual(halden.url, larkspur.url)
+        self.assertEqual(halden.url, "https://products.example.invalid/Halden_Trail")
+        self.assertEqual(larkspur.url, "https://products.example.invalid/Larkspur_Pantry")
+
+    def test_multiple_orders_for_one_client_share_repository(self):
+        self._seed_product("seed-1", "larkspur-order-1", "Larkspur Pantry")
+        self._seed_product("seed-2", "larkspur-order-2", "Larkspur Pantry")
+        first = self.fx.orch._product_repository("larkspur-order-1")
+        second = self.fx.orch._product_repository("larkspur-order-2")
+        self.assertEqual(first.path, second.path)
+        self.assertEqual(first.url, second.url)
+
+    def test_ambiguous_client_identity_fails_closed(self):
+        self._seed_product("seed-1", "mixed-product", "Client One")
+        self._seed_product("seed-2", "mixed-product", "Client Two")
+        with self.assertRaises(ProductRepositoryError):
+            self.fx.orch._product_repository("mixed-product")
+        with self.assertRaises(ProductRepositoryError):
+            self.fx.orch._product_repository("no-orders-product")
+
+    def test_invalid_product_remote_template_fails_closed(self):
+        self._seed_product("seed-a", "order-1", "Client One")
+        self._seed_product("seed-b", "collision-product", "delivery-harness")
+        self.fx.orch.product_git_remote = "https://products.example.invalid/{other}"
+        with self.assertRaises(ValueError):
+            self.fx.orch._product_repository("order-1")
+        self.fx.orch.product_git_remote = "https://github.com/tigrem/{product_id}"
+        with self.assertRaises(ValueError):
+            self.fx.orch._product_repository("collision-product")
+
+    def test_release_records_resolved_product_template_url(self):
+        self.fx.orch.product_git_remote = "https://products.example.invalid/{product_id}"
+        self.fx.submit_new_halden()
+        self.fx.wait_order("order-halden-1")
+        release = json.loads((self.fx.artifacts_dir / "releases" /
+                              "order-halden-1-1.0.0.json").read_text(encoding="utf-8"))
+        self.assertEqual(release["release"]["repo_url"],
+                         "https://products.example.invalid/Halden_Trail")
 
     def test_product_version_commit_is_idempotent(self):
         repo = ProductRepository(self.products, "halden-order-1")
@@ -128,6 +361,7 @@ class ProductWorkflowTests(unittest.TestCase):
                                        expected_rule_kinds=[])
 
     def test_concurrent_generation_is_serialized(self):
+        self._seed_product("seed-shared", "shared-product", "Shared Client")
         barrier = threading.Barrier(2)
         results: list[str] = []
 
@@ -149,7 +383,7 @@ class ProductWorkflowTests(unittest.TestCase):
         for thread in threads:
             thread.join(timeout=20)
         self.assertEqual(sorted(results), ["error", "ok"])
-        repo = ProductRepository(self.products, "shared-product")
+        repo = ProductRepository(self.products, "Shared_Client")
         self.assertEqual(repo.commit_count(), 1)
 
     def test_independent_product_repositories_and_client_checks(self):
@@ -218,7 +452,7 @@ class ProductWorkflowTests(unittest.TestCase):
 
     def test_generic_change_needs_review_creates_no_product_version(self):
         self._submit_generic()
-        repo = ProductRepository(self.products, "generic-order-1")
+        repo = self.fx.orch._product_repository("generic-order-1")
         before = repo.commit_count()
         res = self.fx.call("submit_order", {
             "order_id": "generic-change-1", "run_id": "run-generic", "kind": "change",

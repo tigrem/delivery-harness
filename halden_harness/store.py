@@ -523,6 +523,54 @@ class Store:
         return None
 
     # Financial actions (local exactly-once ledger)
+    def activate_reviewed_change(self, *, order_id: str, product_id: str, version: str,
+                                 config_json: str, release: dict[str, Any],
+                                 reviewer: str, run_id: str | None = None,
+                                 seq: int | None = None, note: str = "") -> None:
+        """Install a reviewed policy, its release record and change state atomically."""
+        now = utc_now_iso()
+        provenance = release.get("provenance") if isinstance(release.get("provenance"), dict) else {}
+        with self._lock:
+            with self._connection() as c:
+                c.execute("UPDATE policies SET active=0 WHERE product_id=?", (product_id,))
+                c.execute(
+                    """INSERT INTO policies (product_id, version, config_json, active, created_at)
+                       VALUES (?,?,?,1,?)
+                       ON CONFLICT(product_id, version) DO UPDATE SET
+                         config_json=excluded.config_json, active=1""",
+                    (product_id, version, config_json, now),
+                )
+                c.execute("UPDATE releases SET active=0 WHERE product_id=?", (product_id,))
+                c.execute(
+                    """INSERT INTO releases
+                       (product_id, version, order_id, run_id, seq, active, record_json, created_at)
+                       VALUES (?,?,?,?,?,1,?,?)
+                       ON CONFLICT(product_id, version) DO UPDATE SET
+                         seq=excluded.seq, active=1, record_json=excluded.record_json""",
+                    (product_id, version, order_id, run_id, seq, json_dumps(release), now),
+                )
+                c.execute(
+                    "UPDATE change_orders SET state='rules_active', last_error=NULL, updated_at=? "
+                    "WHERE order_id=?", (now, order_id))
+                c.execute(
+                    "UPDATE orders SET state='deploying', stage='change_rules_active', note=?, "
+                    "updated_at=? WHERE order_id=?",
+                    (note or (f"Reviewed rules released with product commit "
+                              f"{provenance.get('commit_sha') or 'unknown'}; platform change report not sent."),
+                     now, order_id))
+                c.execute(
+                    "INSERT INTO audit (ts, order_id, product_id, event, data_json) "
+                    "VALUES (?,?,?,?,?)",
+                    (now, order_id, product_id, "change_review_approved", json_dumps({
+                        "reviewer": reviewer, "version": version,
+                        "commit_sha": provenance.get("commit_sha"),
+                        "repo_url": provenance.get("repo_url"),
+                        "checks": provenance.get("checks"),
+                        "remote_verified": provenance.get("remote_verified"),
+                        "verified_sha": provenance.get("verified_sha"),
+                    })),
+                )
+
     def get_action(self, action_key: str) -> dict[str, Any] | None:
         return self.query_one("SELECT * FROM financial_actions WHERE action_key=?", (action_key,))
 

@@ -68,16 +68,18 @@ python -m halden_harness --review approve --order <change-order-id> --reviewer "
 python -m halden_harness --review reject --order <change-order-id> --reviewer "<name>" --reason "<why>"
 ```
 
-Approval installs the reviewed client rules on the existing policy and records `change_review_approved`. It does not create a release, report the change live, or regenerate the product repository: the order note and audit record carry `product_update: pending`. A subsequent product regeneration and validation is required, and the approved rules must not be represented as a released product change until that happens. Unsupported capabilities (photo evidence, packing-cutoff writes) stay listed as warnings, and rejection leaves the active policy unchanged.
+Approval regenerates the product from the approved rules, runs its checks, commits it, publishes and verifies it, and only then atomically activates the merged policy and release record. It does not report the change live to the platform. A failure leaves the previous release active and the change in `needs_review` for retry. Unsupported capabilities (photo evidence, packing-cutoff writes) stay listed as warnings, and rejection leaves the active policy unchanged.
+
+Pinned product dispatch currently covers **missing-item decisions only**; spoiled-item and packing-cutoff product decisions remain unwired. `RefundDesk` keeps ownership of approvals and all financial side effects. The current tree passes 355 local tests; no live Sim Hours validation of it has been established, and the historical Larkspur results predate this integration.
 
 ### Product repositories
 
 Generated product code is written to a local Git repository per product under `SIMHOURS_WORKDIR/<product_id>/`.
 
 - `SIMHOURS_WORKDIR` - directory holding product repositories and working files. It is required before a build can be released; if unset, the release fails explicitly instead of recording the harness repository.
-- `SIMHOURS_GIT_REMOTE` - the product repository URL recorded in release records. It must differ from the harness repository remote.
+- `SIMHOURS_GIT_REMOTE` - the product repository URL recorded in release records. It must differ from the harness repository remote. It may contain `{product_id}`; the placeholder is replaced with the stable product slug derived from the client name (for example `Halden_Trail`), so every order for one client shares one repository. A resolved URL equal to the harness remote is rejected. No placeholder may remain unresolved.
 
-The harness creates local commits and issue records only. It does **not** create remote repositories or push; publishing is a separate, explicitly configured operation. The generated product evaluates the reviewed client rules - it is **not** the live delivery runtime. `RefundDesk` in this harness still serves deliveries.
+The harness creates local commits and issue records only. It does **not** create remote repositories or push; publishing is a separate, explicitly configured operation. When `gh` is not on `PATH`, the provider uses the standard Windows install location (`%ProgramFiles%\GitHub CLI\gh.exe`) if present. The generated product evaluates the reviewed client rules - it is **not** the live delivery runtime. `RefundDesk` in this harness still serves deliveries.
 
 ## What it implements
 

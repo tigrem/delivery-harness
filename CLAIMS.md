@@ -50,9 +50,11 @@ Each claim cites the file(s) that back it. Gaps are listed in the same entry.
 9. **Product repositories and commits are generated when configured.**
    Backing: `product_gen.py`, `product_repo.py`, `orchestrator.py`,
    `tests/test_product_workflow.py`.
-   Gap: they are local repositories only (no push or remote creation); the generated
-   product is not the live delivery runtime (`RefundDesk` still serves deliveries);
-   and no recorded run has product-repository commits.
+   Gap: they are local repositories only (no push or remote creation); pinned product
+   dispatch covers missing-item decisions only (spoiled-item and packing-cutoff
+   decisions are not wired); `RefundDesk` still owns approvals and all financial side
+   effects; and no recorded run has product-repository commits or live validation of
+   the current tree.
 
 10. **Diagnostic mode is fail-closed and redacted.**
     Backing: `world.py` (`_call` allowlist), `store.py` (diagnostic redaction),
@@ -61,6 +63,7 @@ Each claim cites the file(s) that back it. Gaps are listed in the same entry.
 
 ## Known gaps
 
+- Pinned product dispatch is integrated for missing-item decisions only; spoiled-item and packing-cutoff product decisions remain unwired, and `RefundDesk` retains ownership of approvals and financial side effects. Release approval regenerates, checks, publishes and atomically activates the matching product version, but no live run has validated this tree, and the historical Larkspur results predate the integration.
 - No separate product repositories exist for the recorded runs; release commits are
   harness commits.
 - Larkspur's rules were never active in a live run; the recorded run predates them.

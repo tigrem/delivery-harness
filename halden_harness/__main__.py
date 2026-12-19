@@ -100,7 +100,8 @@ def main(argv: list[str] | None = None) -> int:
         from .review import run_review_command
         return run_review_command(args.review, store=Store(settings.db_path),
                                   order_id=args.order, reviewer=args.reviewer,
-                                  reason=args.reason)
+                                  reason=args.reason, product_root=settings.workdir,
+                                  product_remote=settings.git_remote)
 
     if settings.config_errors:
         for error in settings.config_errors:

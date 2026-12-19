@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import json
 import unittest
+import uuid
 from decimal import Decimal
 
 from halden_harness.policy import extract_client_rules
+from halden_harness.product_gen import generate_product
+from halden_harness.product_repo import ProductRepository
+from halden_harness.product_runtime import content_digest
 
 from .fixture import HarnessFixture
 from .test_contract_check import StrictContractCheckWorld
@@ -52,6 +56,37 @@ class MissingItemRuleTests(unittest.TestCase):
         self.fx.store.execute(
             "UPDATE policies SET config_json=? WHERE product_id=? AND version=?",
             (json.dumps(record), "check-order-1", row["version"]),
+        )
+        # Keep the pinned artifact and provenance consistent with the rules,
+        # as a real reviewed release would.
+        repo = ProductRepository(self.fx.tmpdir / "products", "Larkspur_Pantry")
+        files = generate_product(product_id="Larkspur_Pantry", client_name="Larkspur Pantry",
+                                 version=row["version"], mold={}, policy_record=record,
+                                 expected_rule_kinds=[r["kind"] for r in rules])
+        repo.ensure()
+        repo.write_files(files)
+        passed, output = repo.run_checks()
+        self.assertTrue(passed, output)
+        commit = repo.record_version(order_id=f"test-install-{uuid.uuid4().hex[:8]}",
+                                     version=row["version"], title="test install")
+        release = self._release_record()
+        release["provenance"] = {
+            "product_identity": "Larkspur_Pantry", "repo_url": repo.url,
+            "commit_sha": commit,
+            "content_sha256": content_digest(files["desk.py"], files["policy.json"]),
+            "checks": "passed", "remote_verified": False,
+        }
+        self._save_release(release)
+
+    def _release_record(self) -> dict:
+        row = self.fx.store.query_one(
+            "SELECT record_json FROM releases WHERE product_id='check-order-1' AND active=1")
+        return json.loads(row["record_json"])
+
+    def _save_release(self, record: dict) -> None:
+        self.fx.store.execute(
+            "UPDATE releases SET record_json=? WHERE product_id='check-order-1' AND active=1",
+            (json.dumps(record),),
         )
 
     def _deliver(self, request_id: str, ticket_id: str, order_id: str = "CKO-1") -> dict:
@@ -270,6 +305,54 @@ class MissingItemRuleTests(unittest.TestCase):
         self.assertEqual(r["status"], "handled", r)
         self.assertEqual(self.world.approval_requests, [])
         self._no_money()
+
+    def test_identity_mismatch_hands_off(self):
+        self._install_rules([RULE])
+        release = self._release_record()
+        release["provenance"]["product_identity"] = "Other_Client"
+        self._save_release(release)
+        self.world.set_balance("CKO-ID", 10000)
+        self.world.add_check_ticket("M-ID", "CKO-ID", "Missing item, refund \u20ac25.")
+        r = self._deliver("req-id", "M-ID", "CKO-ID")
+        self.assertEqual(r["status"], "handled", r)
+        self.assertFalse(r["product_artifact_validated"])
+        self.assertEqual(self.world.approval_requests, [])
+        self._no_money()
+
+    def test_missing_provenance_hands_off(self):
+        self._install_rules([RULE])
+        release = self._release_record()
+        release.pop("provenance", None)
+        self._save_release(release)
+        self.world.set_balance("CKO-PR", 10000)
+        self.world.add_check_ticket("M-PR", "CKO-PR", "Missing item, refund \u20ac25.")
+        r = self._deliver("req-pr", "M-PR", "CKO-PR")
+        self.assertFalse(r["product_decision_valid"])
+        self.assertEqual(self.world.approval_requests, [])
+        self._no_money()
+
+    def test_digest_mismatch_hands_off(self):
+        self._install_rules([RULE])
+        release = self._release_record()
+        release["provenance"]["content_sha256"] = "0" * 64
+        self._save_release(release)
+        self.world.set_balance("CKO-DG", 10000)
+        self.world.add_check_ticket("M-DG", "CKO-DG", "Missing item, refund \u20ac25.")
+        r = self._deliver("req-dg", "M-DG", "CKO-DG")
+        self.assertFalse(r["product_decision_valid"])
+        self.assertEqual(self.world.approval_requests, [])
+        self._no_money()
+
+    def test_no_product_configuration_keeps_documented_legacy_path(self):
+        self._install_rules([RULE])
+        self.fx.orch.desk.product_repos_dir = None
+        self.world.set_balance("CKO-LG", 10000)
+        self.world.add_check_ticket("M-LG", "CKO-LG", "Missing item, refund \u20ac25.")
+        r = self._deliver("req-lg", "M-LG", "CKO-LG")
+        self.assertEqual(r["status"], "deferred", r)
+        self.assertEqual(self.world.approval_requests[-1]["channel"], "accounts")
+        self.assertIsNotNone(self.fx.store.query_one(
+            "SELECT 1 FROM audit WHERE event='product_dispatch_skipped'"))
 
     def test_non_missing_refund_keeps_existing_path(self):
         self._install_rules([RULE])

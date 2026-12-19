@@ -15,6 +15,24 @@ from halden_harness.store import Store
 from .mock_services import MockRelayServer, MockRelayState, MockWorldServer, MockWorldState
 
 
+class _RecordingProvider:
+    """Test-only provider: records the release sequence without pushing anywhere."""
+
+    def __init__(self):
+        self.calls = []
+
+    def ensure_repository(self, repo):
+        self.calls.append(("ensure_repository", repo.url))
+
+    def create_issue(self, repo, *, title, body):
+        self.calls.append(("create_issue", title))
+        return "test-issue"
+
+    def publish(self, repo, commit, required_files):
+        self.calls.append(("publish", commit))
+        return False
+
+
 class HarnessFixture:
     def __init__(self, world_state: MockWorldState | None = None, reply_output_type: str = "object"):
         self.world_state = world_state or MockWorldState()
@@ -35,8 +53,10 @@ class HarnessFixture:
 
     def _build_stack(self):
         store = Store(self.data_dir / "harness.sqlite3")
+        self.provider = _RecordingProvider()
         orch = Orchestrator(store, self.artifacts_dir, product_repos_dir=self.tmpdir / "products",
-                            product_git_remote="https://products.example.invalid/harness")
+                            product_git_remote="https://products.example.invalid/harness",
+                            product_provider=self.provider)
         contract = FactoryContract(store, orch)
         relay = RelayClient(self.relay_server.url, "swrelay.v1.test-key")
         runner = RelayRunner(relay, contract, orch, wait_s=0, max_workers=4)

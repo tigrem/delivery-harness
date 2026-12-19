@@ -3,8 +3,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .orchestrator import _remote_identity, _repo_url, _resolve_product_remote
 from .policy import PACKING_CUTOFF_OVERRIDE, SPOILED_ITEM_PHOTO_CARD_REFUND
+from .product_gen import generate_product
+from .product_provider import provider_for
+from .product_repo import ProductRepository, safe_product_name
+from .product_runtime import content_digest
 from .store import Store
+from .util import utc_now_iso
 
 CAPABILITY_WARNINGS = {
     SPOILED_ITEM_PHOTO_CARD_REFUND: (
@@ -104,7 +110,62 @@ def _merge_rules(record: dict[str, Any], rules: list[dict[str, Any]]) -> dict[st
     return merged
 
 
-def approve_change(store: Store, order_id: str, reviewer: str, reason: str = "") -> dict[str, Any]:
+def _release_candidate(store: Store, change: dict[str, Any], record: dict[str, Any],
+                       rules: list[dict[str, Any]], *, product_root: Any,
+                       product_remote: str, provider: Any) -> dict[str, Any]:
+    """Generate, check, commit, publish and verify the product from the approved rules."""
+    product_id = str(change.get("product_id") or "")
+    order_id = str(change.get("order_id") or "")
+    version = str(change.get("target_version") or "")
+    if not version:
+        raise RuntimeError("change has no target version")
+    for rule in rules:
+        source = str(rule.get("source") or "") if isinstance(rule, dict) else ""
+        if source and not source.startswith(f"change_order:{order_id}"):
+            raise RuntimeError("candidate rules belong to a different change order")
+    order = store.get_order(order_id) or {}
+    client_name = str(order.get("client_name") or "client")
+    identity = safe_product_name(client_name)
+    remote = _resolve_product_remote(product_remote, identity)
+    if remote and _remote_identity(remote) == _remote_identity(_repo_url()):
+        raise RuntimeError("product remote must differ from the harness remote")
+    repo = ProductRepository(product_root, identity, remote=remote)
+    files = generate_product(
+        product_id=identity, client_name=client_name, version=version, mold={},
+        policy_record=record,
+        expected_rule_kinds=[str(r.get("kind")) for r in rules if isinstance(r, dict)],
+    )
+    repo.ensure()
+    repo.write_files(files)
+    passed, output = repo.run_checks()
+    if not passed:
+        raise RuntimeError(f"generated product checks failed: {output}")
+    commit = repo.record_version(order_id=order_id, version=version,
+                                 title=f"{client_name} {identity}")
+    provider = provider or provider_for(repo)
+    provider.ensure_repository(repo)
+    issue = provider.create_issue(repo, title=f"{client_name} {version}",
+                                  body=f"Order: {order_id}\nVersion: {version}\n")
+    verified = bool(provider.publish(
+        repo, commit, ["desk.py", "checks.py", "policy.json", "README.md"]))
+    return {
+        "version": version, "product_id": product_id,
+        "repo_url": repo.url, "commit_sha": commit,
+        "provenance": {
+            "product_identity": identity, "repo_url": repo.url, "commit_sha": commit,
+            "order_id": order_id, "version": version,
+            "issue": issue or f"issues/{safe_product_name(order_id)}-v{version}.md",
+            "checks": "passed", "remote_verified": verified,
+            "verified_sha": commit if verified else None,
+            "released_at": utc_now_iso(), "activated": True,
+            "content_sha256": content_digest(files["desk.py"], files["policy.json"]),
+        },
+    }
+
+
+def approve_change(store: Store, order_id: str, reviewer: str, reason: str = "", *,
+                   product_root: Any = None, product_remote: str = "",
+                   provider: Any = None) -> dict[str, Any]:
     reviewer = (reviewer or "").strip()
     if not reviewer:
         return {"order_id": order_id, "error": "reviewer is required"}
@@ -141,33 +202,54 @@ def approve_change(store: Store, order_id: str, reviewer: str, reason: str = "")
     rules = _rules(record)
     if not rules:
         return {"order_id": order_id, "error": "candidate has no client rules to activate"}
+    if product_root is None:
+        # Do not activate rules before the matching product version is ready.
+        return {"order_id": order_id,
+                "error": "product release configuration is required; rules were not activated"}
     warnings = _warnings(rules)
+    if warnings:
+        # Capability-dependent rules cannot be activated: the harness cannot
+        # execute them, so releasing them would be a false product claim.
+        blocked = [w["rule_kind"] for w in warnings]
+        detail = "; ".join(w["warning"] for w in warnings)
+        store.audit("change_review_blocked",
+                    {"rule_kinds": blocked,
+                     "capabilities": [w["warning"] for w in warnings]},
+                    order_id=order_id, product_id=product_id)
+        return {"order_id": order_id,
+                "error": (f"cannot approve: rules {blocked} require unavailable "
+                          f"capabilities ({detail})"),
+                "blocked_rules": blocked}
 
-    # Install only the reviewed rules on the existing active policy. The
-    # candidate's Halden-derived policy values and provenance are not copied.
-    active_record = _record(active)
-    store.execute(
-        "UPDATE policies SET config_json=? WHERE product_id=? AND version=?",
-        (json.dumps(_merge_rules(active_record, rules)), product_id, active_version),
-    )
-    store.update_change_order(order_id, state="rules_active", last_error=None)
-    note = ("Reviewed client rules active on the existing policy; no version change, "
-            "release, or live report. The generated product version was not updated; "
-            "regenerate and validate it before further releases.")
+    # The product is generated from the policy that will actually be active:
+    # the existing base values plus the approved rules (never the candidate's
+    # Halden-parsed values).
+    merged = _merge_rules(_record(active), rules)
+    try:
+        release = _release_candidate(store, change, merged, rules,
+                                     product_root=product_root,
+                                     product_remote=product_remote,
+                                     provider=provider)
+    except Exception as e:
+        store.audit("change_review_product_failed",
+                    {"error_type": type(e).__name__}, order_id=order_id, product_id=product_id)
+        store.update_change_order(order_id, last_error=f"product release failed: {type(e).__name__}")
+        return {"order_id": order_id,
+                "error": f"product release failed: {type(e).__name__}: {e}"}
+
+    order = store.get_order(order_id) or {}
+    note = (f"Reviewed rules released with product commit {release['commit_sha']}; "
+            "platform change report not sent.")
     if warnings:
         note += " Unresolved capabilities: " + "; ".join(w["warning"] for w in warnings)
-    store.update_order(order_id, state="deploying", stage="change_rules_active",
-                       note=note[:500])
-    store.audit(
-        "change_review_approved",
-        {"reviewer": reviewer, "target": target, "base": base,
-         "active_version": active_version,
-         "rule_kinds": [r.get("kind") for r in rules if isinstance(r, dict)],
-         "capability_warnings": warnings, "reason": reason,
-         "product_update": "pending: generated product version not updated"},
-        order_id=order_id, product_id=product_id,
+    store.activate_reviewed_change(
+        order_id=order_id, product_id=product_id, version=target,
+        config_json=json.dumps(merged), release=release, reviewer=reviewer,
+        run_id=str(order.get("run_id") or "") or None,
+        seq=None, note=note,
     )
-    return {"order_id": order_id, "approved": True, "active_version": active_version,
+    return {"order_id": order_id, "approved": True, "active_version": target,
+            "commit_sha": release["commit_sha"], "repo_url": release["repo_url"],
             "rules": [r.get("kind") for r in rules if isinstance(r, dict)],
             "capability_warnings": warnings}
 
@@ -198,7 +280,8 @@ def reject_change(store: Store, order_id: str, reviewer: str, reason: str = "") 
 
 
 def run_review_command(action: str, *, store: Store, order_id: str = "", reviewer: str = "",
-                       reason: str = "") -> int:
+                       reason: str = "", product_root: Any = None,
+                       product_remote: str = "", provider: Any = None) -> int:
     if action == "list":
         result: Any = {"pending": pending_changes(store)}
     elif not order_id:
@@ -206,7 +289,9 @@ def run_review_command(action: str, *, store: Store, order_id: str = "", reviewe
     elif action == "show":
         result = inspect_change(store, order_id)
     elif action == "approve":
-        result = approve_change(store, order_id, reviewer, reason)
+        result = approve_change(store, order_id, reviewer, reason,
+                                product_root=product_root,
+                                product_remote=product_remote, provider=provider)
     elif action == "reject":
         result = reject_change(store, order_id, reviewer, reason)
     else:

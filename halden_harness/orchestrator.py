@@ -18,7 +18,11 @@ from .policy import (
     next_minor_version,
 )
 from .product_gen import generate_product
-from .product_repo import ProductRepository, ProductRepositoryError
+from .product_provider import provider_for
+from .product_repo import (
+    ProductRepository, ProductRepositoryError, canonical_product_slug, safe_product_name,
+)
+from .product_runtime import content_digest
 from .selftest import run_self_checks
 from .store import Store
 from .util import json_dumps, parse_dt, utc_now_iso
@@ -46,6 +50,20 @@ def _remote_identity(url: str) -> str:
     parts = [p for p in value.split("/")
              if p and p.lower() not in ("https", "http", "ssh", "git", "git@")]
     return "/".join(parts[-2:]).lower()
+
+
+def _resolve_product_remote(template: str, product_id: str) -> str:
+    """Resolve one product's remote from an optional ``{product_id}`` template."""
+    if not template:
+        return ""
+    if "{product_id}" in template:
+        resolved = template.replace("{product_id}", safe_product_name(product_id))
+    else:
+        resolved = template
+    resolved = resolved.strip()
+    if not resolved or "{" in resolved or "}" in resolved:
+        raise ValueError(f"invalid product git remote for {product_id!r}")
+    return resolved
 
 
 # A change order is recoverable until it is confirmed or definitively rejected.
@@ -80,13 +98,14 @@ def _report_error_outcome(exc: Exception) -> str:
 class Orchestrator:
     def __init__(self, store: Store, artifacts_dir: Path, *, max_workers: int = 8,
                  diagnostic: bool = False, product_repos_dir: Path | None = None,
-                 product_git_remote: str = ""):
+                 product_git_remote: str = "", product_provider: Any = None):
         self.store = store
         self.artifacts_dir = artifacts_dir
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         self.diagnostic = diagnostic
         self.product_repos_dir = product_repos_dir
         self.product_git_remote = product_git_remote
+        self.product_provider = product_provider
         if product_repos_dir is not None:
             root = Path(product_repos_dir).resolve()
             harness_root = Path(__file__).resolve().parents[1]
@@ -99,7 +118,8 @@ class Orchestrator:
                     "product git remote must differ from the harness repository remote")
         self._generation_locks: dict[str, threading.Lock] = {}
         self._generation_locks_guard = threading.Lock()
-        self.desk = RefundDesk(store, artifacts_dir, diagnostic=diagnostic)
+        self.desk = RefundDesk(store, artifacts_dir, diagnostic=diagnostic,
+                               product_repos_dir=product_repos_dir)
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="harness-order")
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -163,11 +183,19 @@ class Orchestrator:
         return WorldClient(mcp_url, token, artifacts_dir=self.artifacts_dir,
                            label=token_key, diagnostic=self.diagnostic)
 
+    def _product_slug(self, product_id: str) -> str:
+        """Canonical product identity: the one client name recorded for the product."""
+        return canonical_product_slug(self.store, product_id)
+
     def _product_repository(self, product_id: str) -> ProductRepository | None:
         if not self.product_repos_dir:
             return None
-        return ProductRepository(self.product_repos_dir, product_id,
-                                 remote=self.product_git_remote)
+        slug = self._product_slug(product_id)
+        remote = _resolve_product_remote(self.product_git_remote, slug)
+        if remote and _remote_identity(remote) == _remote_identity(_repo_url()):
+            raise ValueError(
+                "resolved product git remote must differ from the harness repository remote")
+        return ProductRepository(self.product_repos_dir, slug, remote=remote)
 
     def _generation_lock(self, product_id: str) -> threading.Lock:
         with self._generation_locks_guard:
@@ -192,8 +220,10 @@ class Orchestrator:
         if repo is None:
             raise ProductRepositoryError(
                 "product repository configuration is required; set SIMHOURS_WORKDIR")
-        with self._generation_lock(product_id):
-            files = generate_product(product_id=product_id, client_name=client_name,
+        with self._generation_lock(repo.product_id):
+            # Lock by canonical product identity: two orders for one client
+            # share a repository and must not interleave.
+            files = generate_product(product_id=repo.product_id, client_name=client_name,
                                      version=version, mold=mold, policy_record=policy_record,
                                      expected_rule_kinds=expected_rule_kinds)
             repo.ensure()
@@ -204,7 +234,16 @@ class Orchestrator:
                     f"generated product checks failed for {product_id} {version}: {output}")
             commit = repo.record_version(order_id=order_id, version=version,
                                          title=f"{client_name} {product_id}")
-            return repo.url, commit
+            provider = self.product_provider or provider_for(repo)
+            provider.ensure_repository(repo)
+            provider.create_issue(
+                repo, title=f"{client_name} {product_id} {version}",
+                body=f"Order: {order_id}\nVersion: {version}\n",
+            )
+            verified = provider.publish(repo, commit,
+                                        ["desk.py", "checks.py", "policy.json", "README.md"])
+            digest = content_digest(files["desk.py"], files["policy.json"])
+            return repo.url, commit, bool(verified), digest
 
     def _process_new_order(self, order_id: str) -> None:
         row = self.store.get_order(order_id)
@@ -294,7 +333,7 @@ class Orchestrator:
                 "SELECT config_json FROM policies WHERE product_id=? AND version='1.0.0'",
                 (product_id,),
             )
-            repo_url, product_commit = self._generate_product(
+            repo_url, product_commit, remote_verified, artifact_digest = self._generate_product(
                 product_id=product_id, client_name=client_name or "client",
                 order_id=order_id, version="1.0.0", mold=mold,
                 policy_record=json.loads((policy_row or {}).get("config_json") or "{}"),
@@ -313,13 +352,32 @@ class Orchestrator:
             if isinstance(mark_res, dict) and isinstance(mark_res.get("release"), dict):
                 mark_res = {**mark_res, **mark_res["release"]}
             seq = mark_res.get("seq") if isinstance(mark_res, dict) else None
-            self.store.add_release(product_id, "1.0.0", order_id, run_id, seq, release)
+            # Provenance is local audit metadata; the platform release schema
+            # does not accept extra properties.
+            release_record = {
+                **release,
+                "provenance": {
+                    "product_identity": safe_product_name(client_name or "client"),
+                    "repo_url": repo_url,
+                    "commit_sha": product_commit,
+                    "order_id": order_id,
+                    "version": "1.0.0",
+                    "issue": f"issues/{safe_product_name(order_id)}-v1.0.0.md",
+                    "checks": "passed",
+                    "remote_verified": remote_verified,
+                    "verified_sha": product_commit if remote_verified else None,
+                    "released_at": utc_now_iso(),
+                    "activated": True,
+                    "content_sha256": artifact_digest,
+                },
+            }
+            self.store.add_release(product_id, "1.0.0", order_id, run_id, seq, release_record)
             self.store.update_order(order_id, state="live", stage="live", release_version="1.0.0",
                                     note="Initial release live.")
             self._write_json(
                 self.artifacts_dir / "releases" / f"{product_id}-1.0.0.json",
                 {"product_id": product_id, "version": "1.0.0", "order_id": order_id, "run_id": run_id,
-                 "seq": seq, "release": release, "mark_build_complete_response": mark_res,
+                 "seq": seq, "release": release_record, "mark_build_complete_response": mark_res,
                  "ts": utc_now_iso()},
             )
             self._stage(product_id=product_id, order_id=order_id, stage="deploy+release",
@@ -553,7 +611,7 @@ class Orchestrator:
                         detail="change requires review; policy not activated or reported")
             return self.store.get_change_order(order_id)
         try:
-            _, product_commit = self._generate_product(
+            _, product_commit, _, _ = self._generate_product(
                 product_id=product_id,
                 client_name=str(row.get("client_name") or "client"),
                 order_id=order_id, version=target_version, mold=mold_update,
@@ -814,10 +872,27 @@ class Orchestrator:
             report_res = json.loads(change.get("report_json") or "null")
         except Exception:
             report_res = None
+        product_repo_url = self._product_repo_url(product_id)
+        product_commit = change.get("commit_sha") or ""
         release = {
             "version": target, "product_id": product_id,
-            "repo_url": self._product_repo_url(product_id),
-            "commit_sha": change.get("commit_sha") or "",
+            "repo_url": product_repo_url,
+            "commit_sha": product_commit,
+            "provenance": {
+                "product_identity": safe_product_name(str(row.get("client_name") or "client")),
+                "repo_url": product_repo_url,
+                "commit_sha": product_commit,
+                "order_id": order_id,
+                "version": target,
+                "issue": f"issues/{safe_product_name(order_id)}-v{target}.md",
+                "checks": "passed",
+                # The change path does not persist the provider's verification
+                # result yet; it is reported as unknown rather than claimed.
+                "remote_verified": None,
+                "verified_sha": None,
+                "released_at": utc_now_iso(),
+                "activated": True,
+            },
             "notes": ("Holiday policy change: 45-day full-refund window for orders delivered "
                       "Nov 15-Dec 31, 10% late-return store-credit bonus after label fee, "
                       "approval limit $150; other rules unchanged." if parsed.get("recognized")

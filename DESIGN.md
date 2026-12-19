@@ -48,15 +48,29 @@ this is a known weakness for the "checks outside the builders' reach" rubric.
 
 A release activates a policy version in SQLite and reports it with
 `mark_build_complete`. Deliveries load the active policy per request
-(`RefundDesk._load_policy`) and record `served_by_version`, so routing is by
-version. The data directory is a single SQLite database in WAL mode.
+(`RefundDesk._load_policy`) and record `served_by_version` and
+`served_by_commit`, so routing is by version and each delivery is attributed to
+the release commit recorded for it. This attribution is not proof that the
+pinned product code executed the delivery. New release records carry a local
+`provenance` object (identity, repository URL, product commit, order/version,
+issue path, check result, remote-verification status, timestamp, activation);
+it is local audit metadata and is not sent in the platform release payload. The
+data directory is a single SQLite database in WAL mode.
+
+The generated product's missing-item decision is dispatched by the delivery
+runtime when the pinned release validates against the active policy; the product
+is written, checked, committed and published to the product repository on review
+approval. Spoiled-item and packing-cutoff product decisions are not yet
+dispatched. `RefundDesk` retains ownership of approvals and every financial side
+effect, and no live validation of this tree has been established.
 
 ## Change-over
 
 On a change order `_prepare_change` parses the request, gates the candidate, and
 stores it inactive. A generic client change is held in `needs_review`; a reviewer
-must use `--review approve|reject`. Approval installs only the reviewed client
-rules on the existing policy and records `product_update: pending` - the product
-version is not regenerated. A Halden change follows the report-first blue-green
-flow: `report_change_live` is confirmed before the active pointer switches, and a
+must use `--review approve|reject`. Approval regenerates, checks, commits,
+publishes and verifies the product from the approved rules, then atomically
+installs the merged policy and release record. The product code is still not
+executed by deliveries. A Halden change follows the report-first blue-green flow:
+`report_change_live` is confirmed before the active pointer switches, and a
 timeout is reconciled after restart rather than marked failed.
