@@ -71,6 +71,10 @@ Each claim cites the file(s) that back it. Gaps are listed in the same entry.
   repository exists (`https://github.com/tigrem/Larkspur_Pantry`, commit
   `c9e2d9faaad4aa0009d65720af19292e173f0df9`, verified on GitHub by the operator), but it
   is not attributed to either historical Sim Hours run without evidence.
+- **The Halden Trail product repository is missing**; only the Larkspur Pantry repository
+  has been published.
+- **GitHub issues were not created.** Issue records exist only as local Markdown files in
+  the product repository (`issues/<order>-v<version>.md`).
 - Larkspur's rules were never active in a live run; the recorded run predates them.
 - Photo verification, packing-cutoff writes and approval/webhook payload formats are
   unvalidated against the platform.

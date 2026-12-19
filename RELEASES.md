@@ -7,7 +7,8 @@ recorded and are not product-repository commits. Times are the local `created_at
 timestamps.
 
 Harness repository: `https://github.com/tigrem/delivery-harness`
-Submission commit before these documentation changes: `e4fa3820dc5e215e40696b4f83cc45b4d4b7ea08`
+
+Historical commit references in this document (including `e4fa3820dc5e215e40696b4f83cc45b4d4b7ea08` and the earlier run commits) are historical references only. Documentation changes create newer commits, so no SHA here should be read as the final submission commit; use `git rev-parse HEAD` at submission time.
 
 ## Halden Trail (`halden-order-1`)
 

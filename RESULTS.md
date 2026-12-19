@@ -71,5 +71,14 @@ From the external debrief for later Larkspur run `01a28e5c-2b9b-77b1-8ea7-fddc06
 - Cost not measured
 - The platform reported **984 distinct steps** over **41 minutes**
 
+From the external debrief for Larkspur run `01a28f4e-d394-7462-af5c-c249c0be39bf`:
+
+- Status **ended** - the run was ended before completion and is not a successful delivery
+- Overall score **2**
+- Outcome correctness **0** (phase acceptance not reached)
+- Hidden requirements discovered **1/7**
+- Change checks **0/2** at full marks
+- Model cost **not measured**; the debrief says no model gateway was used
+
 These are platform figures, not derivable from the repository database, and they do not
 establish that the current code was validated in a live run.
