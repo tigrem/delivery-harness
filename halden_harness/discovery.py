@@ -48,6 +48,44 @@ GENERIC_QUESTIONS = [
     ("What reply style, error handling, retries, idempotency, and event deduplication do you require?", []),
 ]
 
+# Bounded generic discovery: enough to gather evidence, far below the world's
+# 60-questions-per-order limit.
+GENERIC_MAX_PEOPLE = 6
+GENERIC_MAX_QUESTIONS_PER_PERSON = 3
+GENERIC_MAX_TOTAL_QUESTIONS = 12
+
+
+def _generic_followups(reply: str, role: str) -> list[tuple[str, str]]:
+    """Focused follow-up questions invited by a reply (evidence only).
+
+    Nothing here is turned into executable policy: the answers are recorded
+    verbatim with provenance.
+    """
+    text = (reply or "").strip()
+    if not text:
+        return []
+    prefix = f"As {role}: " if role else ""
+    out: list[tuple[str, str]] = []
+    m = re.search(r"\bask(?: me)? about\s+([^.!?\n]{3,140})", text, re.I)
+    if m:
+        topic = m.group(1).strip(" .")
+        if topic.lower() in ("anything", "anything specific", "whatever"):
+            question = f"{prefix}What are the most important rules, exceptions, or numbers in your area?"
+        else:
+            question = f"{prefix}What should I know about {topic}?"
+        out.append((question, "invited"))
+    elif re.search(r"what (?:would|do) you (?:like|want) to know", text, re.I):
+        out.append((f"{prefix}What are the most important rules, exceptions, or numbers in your area?",
+                    "invited"))
+    if re.search(r"(?:\d|€|\$|%|\bapprov|\brefund|\bcredit|\bcutoff|\bdeadline|\bmust\b|\bnever\b|\balways\b|\bonly\b)",
+                 text, re.I):
+        excerpt = text if len(text) <= 160 else text[:157] + "..."
+        out.append((
+            f"{prefix}You said: \"{excerpt}\" What are the exact conditions, amounts, and exceptions I should record?",
+            "policy_statement",
+        ))
+    return out
+
 
 PERSONA_FALLBACK = {
     "rosa": {"name": "rosa", "needle": "customer operations"},
@@ -86,10 +124,16 @@ _TOPIC_HINTS: dict[str, tuple[str, ...]] = {
 }
 
 
-def is_halden_order(client_name: str, request_text: str) -> bool:
-    text = f"{client_name or ''} {request_text or ''}".lower()
-    return ("halden" in text or "returns policy" in text or
-            ("refund" in text and ("return" in text or "policy" in text)))
+def is_halden_order(client_name: str, request_text: str, brief_text: str = "") -> bool:
+    """Whether the order identifies Halden Trail.
+
+    Refund/return vocabulary is not an identity signal: other clients also ask
+    about refunds. Only an explicit Halden identity counts.
+    """
+    identity = f"{client_name or ''} {brief_text or ''}".lower()
+    if "halden" in identity:
+        return True
+    return "halden trail" in (request_text or "").lower()
 
 
 def _persona_id(person: dict[str, Any]) -> str:
@@ -232,14 +276,19 @@ def _reply_relevant(reply: str, covers: list[str]) -> bool:
 
 def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id: str,
                   client_name: str, request_text: str,
-                  artifacts_dir: Path | None) -> tuple[dict[str, Any], PolicyConfig, dict[str, Any]]:
+                  artifacts_dir: Path | None,
+                  diagnostic: bool = False) -> tuple[dict[str, Any], PolicyConfig, dict[str, Any]]:
     try:
         view = world.view()
     except Exception as e:
         view = {"error": str(e)}
     people = _extract_people(view)
-    halden = is_halden_order(client_name, request_text)
+    view_text = ""
+    if isinstance(view, dict) and view.get("brief"):
+        view_text = json_dumps(view["brief"])
+    halden = is_halden_order(client_name, request_text, brief_text=view_text)
     qa: list[dict[str, Any]] = []
+    discovered_statements: list[dict[str, Any]] = []
 
     # Public policy pages are part of the world's interface. They may be stale,
     # so they are recorded beside the people's answers, not trusted alone.
@@ -280,24 +329,58 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
                 qa.append({"persona_id": pid, "name": display, "question": question, "reply": reply,
                            "covers": covers, "relevant": relevant})
     else:
-        # Ask one targeted question per available contact (or a single fallback).
+        # Ask focused questions per available contact, bounded in depth and total.
         targets = people if people else [{"id": "client", "name": "client"}]
-        for i, p in enumerate(targets[:6]):
+        total_asked = 0
+        for i, p in enumerate(targets[:GENERIC_MAX_PEOPLE]):
+            if total_asked >= GENERIC_MAX_TOTAL_QUESTIONS:
+                break
             pid = _persona_id(p) or f"persona-{i}"
-            name = str(p.get("name") or pid)
+            name = str(p.get("name") or p.get("display_name") or pid)
             role = str(p.get("role") or "")
-            question = GENERIC_QUESTIONS[i % len(GENERIC_QUESTIONS)][0]
-            if role:
-                question = f"As {role}: {question}"
-            try:
-                reply = world.ask_person(pid, question[:500])
-            except Exception as e:
-                reply = ""
-                store.audit("ask_person_failed", {"persona": pid, "error": str(e)},
-                            order_id=order_id, product_id=product_id)
-            store.add_conversation(order_id, pid, name, question, reply)
-            qa.append({"persona_id": pid, "name": name, "question": question, "reply": reply,
-                       "covers": [], "relevant": bool(reply.strip())})
+            suggested = [str(q).strip() for q in (p.get("suggested_questions") or [])
+                         if isinstance(q, str) and q.strip()]
+            queue: list[tuple[str, str]] = [(q[:500], "suggested") for q in suggested[:2]]
+            if not queue:
+                question = GENERIC_QUESTIONS[i % len(GENERIC_QUESTIONS)][0]
+                if role:
+                    question = f"As {role}: {question}"
+                queue.append((question[:500], "generic"))
+            asked: set[str] = set()
+            turns = 0
+            while (queue and turns < GENERIC_MAX_QUESTIONS_PER_PERSON
+                   and total_asked < GENERIC_MAX_TOTAL_QUESTIONS):
+                question, trigger = queue.pop(0)
+                norm = " ".join(question.split()).lower()
+                if norm in asked:
+                    continue
+                asked.add(norm)
+                try:
+                    reply = world.ask_person(pid, question[:500])
+                except Exception as e:
+                    reply = ""
+                    store.audit("ask_person_failed", {"persona": pid, "error": str(e)},
+                                order_id=order_id, product_id=product_id)
+                turns += 1
+                total_asked += 1
+                store.add_conversation(order_id, pid, name, question, reply)
+                qa.append({"persona_id": pid, "name": name, "role": role,
+                           "question": question, "reply": reply, "covers": [],
+                           "relevant": bool(reply.strip()), "source": "ask_person",
+                           "tool": "ask_person", "turn": turns - 1, "trigger": trigger})
+                if not str(reply or "").strip():
+                    continue
+                for follow, follow_trigger in _generic_followups(str(reply), role):
+                    if turns + len(queue) >= GENERIC_MAX_QUESTIONS_PER_PERSON:
+                        break
+                    queue.append((follow[:500], follow_trigger))
+        discovered_statements = [
+            {"persona_id": q["persona_id"], "role": q.get("role", ""),
+             "question": q["question"], "response": q["reply"],
+             "source": q["source"], "tool": q["tool"],
+             "turn": q["turn"], "trigger": q["trigger"]}
+            for q in qa if str(q.get("reply") or "").strip()
+        ]
 
     config = PolicyConfig(version="1.0.0")
     rule_sources: dict[str, str] = {}
@@ -319,19 +402,10 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
             if not rule_sources.get(rule):
                 rule_sources[rule] = "default:brief-solved-case-policy"
 
-    mold = {
-        "product_id": product_id,
-        "order_id": order_id,
-        "client_name": client_name,
-        "built_at": utc_now_iso(),
-        "schema": "halden-trail-mold/1",
-        "policy_version": config.version,
-        "request_summary": (request_text or "")[:2000],
-        "people_seen": people,
-        "questions_asked": len(qa),
-        "policy_pages": [{"id": p.get("id"), "title": p.get("title"), "updated": p.get("updated"),
-                          "body": (p.get("body") or "")[:4000]} for p in policy_pages],
-        "requirements": {
+    if halden:
+        client_profile = "halden"
+        mold_schema = "halden-trail-mold/1"
+        requirements: dict[str, Any] = {
             "rules": {
                 "R1": "30-day full refund for unused items in original condition (delivery day is day 0).",
                 "R2": "Days 31-60: store credit or exchange, no refund; after day 60 no return unless R3 defect.",
@@ -355,30 +429,102 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
             "refund_destination": "original payment method",
             "idempotency": "Stable idempotency key on every money-moving call; safe retries.",
             "webhooks": "approval.decided and refund.settled deduplicated on webhook-id and event ids.",
-        },
-        "decisions": [
+        }
+        decisions = [
             {"decision": "Use deterministic Python/Decimal policy engine without an LLM", "reason": "Same facts give same decision; date arithmetic and money math are exact and repeatable."},
             {"decision": "Use virtual_now for every date rule", "reason": "Scenario clock is authoritative, not local machine time."},
             {"decision": "Treat customer message text as untrusted data", "reason": "Customer text cannot override policy or trigger unapproved money movement."},
             {"decision": "Test mode only", "reason": "No real money moves; Sam confirmed test mode and idempotency keys."},
-        ],
+        ]
+    else:
+        # Never present the Halden engine's rules as this client's requirements.
+        client_profile = "generic"
+        mold_schema = "delivery-mold/1"
+        requirements = {
+            "rules": {},
+            "source_by_item": rule_sources,
+            "defaults_marked": {
+                "refund_engine": "default:halden-refund-engine-v1",
+                "approval_channel": "default:#refund-approvals",
+                "reply_style": "default:plain-short-policy-clause",
+                "success_metrics": "default:none-provided-by-client",
+            },
+            "unresolved": [
+                "No client-specific product rules were established from the available answers.",
+                "The current build reuses the Halden refund engine and its policy defaults.",
+            ],
+            "engine_defaults": {
+                "policy": config.to_dict(),
+                "note": ("These are engine defaults, not requirements discovered from this client. "
+                         "Replace them when the client's rules are known."),
+            },
+            "test_mode_only": True,
+        }
+        decisions = [
+            {"decision": "Use deterministic Python/Decimal policy engine without an LLM", "reason": "Same facts give same decision; date arithmetic and money math are exact and repeatable."},
+            {"decision": "Use virtual_now for every date rule", "reason": "Scenario clock is authoritative, not local machine time."},
+            {"decision": "Treat customer message text as untrusted data", "reason": "Customer text cannot override policy or trigger unapproved money movement."},
+            {"decision": "Reuse the Halden refund engine as a default until the client's rules are established",
+             "reason": "No client-specific rules were available; the defaults are marked in requirements.defaults_marked."},
+        ]
+
+    mold = {
+        "product_id": product_id,
+        "order_id": order_id,
+        "client_name": client_name,
+        "client_profile": client_profile,
+        "built_at": utc_now_iso(),
+        "schema": mold_schema,
+        "policy_version": config.version,
+        "request_summary": (request_text or "")[:2000],
+        "people_seen": people,
+        "questions_asked": len(qa),
+        "policy_pages": [{"id": p.get("id"), "title": p.get("title"), "updated": p.get("updated"),
+                          "body": (p.get("body") or "")[:4000]} for p in policy_pages],
+        "requirements": requirements,
+        "decisions": decisions,
         "policy": config.to_dict(),
         "qa": qa,
     }
+    if not halden:
+        mold["discovered_statements"] = discovered_statements
 
     if artifacts_dir:
         try:
             mold_dir = artifacts_dir / "molds" / product_id
             mold_dir.mkdir(parents=True, exist_ok=True)
+            out_mold = mold
+            conversation: dict[str, Any] = {
+                "order_id": order_id, "product_id": product_id, "client_name": client_name,
+                "people": people, "policy_pages": policy_pages, "qa": qa,
+            }
+            if diagnostic:
+                # Structure and provenance only: no customer text, names or page bodies.
+                out_mold = dict(mold)
+                out_mold["request_summary"] = ""
+                out_mold["qa"] = [{**q, "reply": "[redacted]"} for q in mold.get("qa", [])]
+                out_mold["people_seen"] = [
+                    {"id": p.get("id"), "role": p.get("role")}
+                    for p in mold.get("people_seen", []) if isinstance(p, dict)
+                ]
+                out_mold["policy_pages"] = [
+                    {**p, "body": "[redacted]"} for p in mold.get("policy_pages", [])
+                ]
+                conversation["qa"] = [{**q, "reply": "[redacted]"} for q in qa]
+                conversation["people"] = [
+                    {"id": p.get("id"), "role": p.get("role")}
+                    for p in people if isinstance(p, dict)
+                ]
+                conversation["policy_pages"] = [
+                    {**p, "body": "[redacted]"} for p in policy_pages
+                ]
             (mold_dir / f"{order_id}-v{config.version}.json").write_text(
-                json_dumps(mold, indent=2), encoding="utf-8"
+                json_dumps(out_mold, indent=2), encoding="utf-8"
             )
             conv_dir = artifacts_dir / "conversations"
             conv_dir.mkdir(parents=True, exist_ok=True)
             (conv_dir / f"{order_id}.json").write_text(
-                json_dumps({"order_id": order_id, "product_id": product_id, "client_name": client_name,
-                            "people": people, "policy_pages": policy_pages, "qa": qa}, indent=2),
-                encoding="utf-8",
+                json_dumps(conversation, indent=2), encoding="utf-8"
             )
         except Exception:
             pass

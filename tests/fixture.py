@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import time
@@ -34,7 +35,8 @@ class HarnessFixture:
 
     def _build_stack(self):
         store = Store(self.data_dir / "harness.sqlite3")
-        orch = Orchestrator(store, self.artifacts_dir)
+        orch = Orchestrator(store, self.artifacts_dir, product_repos_dir=self.tmpdir / "products",
+                            product_git_remote="https://products.example.invalid/harness")
         contract = FactoryContract(store, orch)
         relay = RelayClient(self.relay_server.url, "swrelay.v1.test-key")
         runner = RelayRunner(relay, contract, orch, wait_s=0, max_workers=4)
@@ -122,6 +124,21 @@ class HarnessFixture:
             self.runner.run_once(wait_s=0)
             time.sleep(0.02)
         raise TimeoutError(message or "condition not met")
+
+    def authorize_policy(self, product_id: str, *, threshold: str = "250") -> None:
+        """Explicitly establish a trusted approval threshold for a test product.
+
+        Mirrors an operator/contract fixture configuring the client's policy,
+        instead of relying on the engine's default being treated as client rules.
+        """
+        row = self.store.active_policy(product_id)
+        record = json.loads(row["config_json"])
+        record["approval_threshold"] = threshold
+        record["approval_threshold_source"] = "client"
+        self.store.execute(
+            "UPDATE policies SET config_json=? WHERE product_id=? AND version=?",
+            (json.dumps(record), product_id, row["version"]),
+        )
 
     @property
     def world_config(self) -> dict[str, Any]:

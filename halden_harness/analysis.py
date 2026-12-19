@@ -23,6 +23,8 @@ class MessageAnalysis:
     decline_replacement: bool = False
     used_non_defect: bool = False
     line_id: str | None = None
+    missing_item: bool = False
+    spoiled_item: bool = False
     items: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -60,7 +62,7 @@ DEFECT_RE = re.compile(
     r"failed|malfunction(?:ed|ing)?|snapped|warped|arrived\s+(?:broken|damaged|cracked)|"
     r"(?:came|come|comes)\s+apart|won'?t\s+(?:turn\s+on|power\s+on|start|charge)|"
     r"(?:sole|seam|zipper|button|strap|handle|cover|heel)\s+(?:is\s+)?coming\s+off|"
-    r"fell\s+apart|broke)\b",
+    r"fell\s+apart|broke|spoil(?:ed|t))\b",
     re.I,
 )
 
@@ -81,19 +83,79 @@ MISSING_RE = re.compile(
     re.I,
 )
 
+# A missing *item/meal/box*, distinct from missing parts of a returned product.
+MISSING_ITEM_RE = re.compile(
+    r"\bmissing\b[^.!?]{0,40}\b(?:items?|meals?|box|order|delivery|product)\b"
+    r"|\b(?:items?|meals?|box|order|delivery|product)\b[^.!?]{0,20}\b(?:is|was|were|are)?\s*missing\b"
+    r"|\b(?:didn'?t|did not|never)\s+(?:arrive|come)\b",
+    re.I,
+)
+SPOILED_RE = re.compile(r"\bspoil(?:ed|t)\b", re.I)
+
 REFUND_RE = re.compile(r"\b(?:refund(?:ed)?|money\s+back|cash\s+back|refund\s+please)\b", re.I)
 CREDIT_RE = re.compile(r"\b(?:store\s+credit|credit)\b", re.I)
 EXCHANGE_RE = re.compile(r"\b(?:exchange|swap|replace\s+with\s+(?:a|another)|different\s+(?:size|color|colour|item))\b", re.I)
 ACCEPT_CREDIT_RE = re.compile(r"\b(?:i'?ll\s+take|take|accept|choose|go\s+with|okay\s+with|yes\s+to)\b[^.!?]{0,30}\b(?:store\s+)?credit\b|\bcredit\s+(?:please|is\s+fine|sounds\s+good|works)\b", re.I)
 ACCEPT_EXCHANGE_RE = re.compile(r"\b(?:i'?ll\s+take|take|accept|choose|go\s+with|okay\s+with|yes\s+to)\b[^.!?]{0,30}\bexchange\b|\bexchange\s+(?:please|is\s+fine|sounds\s+good|works)\b", re.I)
 DECLINE_REPLACEMENT_RE = re.compile(
-    r"\b(?:decline|reject|no\s+thanks?|rather\s+(?:have\s+a\s+refund|not)|"
+    r"\b(?:decline|reject|no\s+thanks?|no\s+(?:a\s+)?replacement|"
+    r"not\s+(?:a\s+)?replacement|rather\s+(?:have\s+a\s+refund|not)|"
     r"don'?t\s+want\s+(?:a\s+)?replacement|want\s+(?:a\s+)?refund\s+instead|"
     r"refund\s+instead|skip\s+the\s+replacement)\b",
     re.I,
 )
 USED_RE = re.compile(r"\b(?:used\s+(?:it|once|a\s+few\s+times|several\s+times|for\s+\w+)|worn\s+(?:it|once|a\s+few\s+times))\b", re.I)
 UNUSED_RE = re.compile(r"\b(?:unused|unworn|never\s+used|haven'?t\s+used|not\s+used|tags?\s+(?:still\s+)?on|original\s+condition)\b", re.I)
+
+ACTION_PATTERNS = {"refund": REFUND_RE, "credit": CREDIT_RE, "exchange": EXCHANGE_RE}
+
+_NEGATION_RE = re.compile(
+    r"\b(?:no|not|never|without|decline|declined|reject|rejected|stop|cancel|"
+    r"don'?t|doesn'?t|didn'?t|isn'?t|wasn'?t|won'?t|can'?t|cannot)\b|n't\b",
+    re.I,
+)
+
+
+_SCOPE_ACTION_RE = re.compile(
+    r"\b(?:refund(?:ed)?|credit|exchange|replacement?|cancel|return(?:ed)?|pause|skip|swap)\b",
+    re.I,
+)
+
+
+def _mention_is_negated(text: str, index: int, window: int = 20) -> bool:
+    """Whether the action mention at ``index`` is inside a negation's scope.
+
+    Negation carries across commas ("I really don't think you should, under any
+    circumstances, refund me") but stops at a later action mention ("I don't
+    want store credit; refund €20") unless the two are joined by "or"/"nor"
+    ("I don't want a refund or an exchange").
+    """
+    prefix = text[:index]
+    boundary = max(prefix.rfind(ch) for ch in ".;!?") + 1
+    segment = prefix[boundary:]
+    last_end = None
+    for m in _SCOPE_ACTION_RE.finditer(segment):
+        last_end = m.end()
+    if last_end is not None and not re.search(r"\b(?:or|nor)\b", segment[last_end:], re.I):
+        segment = segment[last_end:]
+    words = re.findall(r"[A-Za-z']+", segment)
+    return bool(_NEGATION_RE.search(" ".join(words[-window:])))
+
+
+def affirmative_positions(text: str, pattern: re.Pattern[str]) -> list[int]:
+    """Start indexes of pattern matches that are not inside a negation's scope."""
+    value = text or ""
+    return [m.start() for m in pattern.finditer(value) if not _mention_is_negated(value, m.start())]
+
+
+def affirmative_match(text: str, pattern: re.Pattern[str]) -> bool:
+    """True when the pattern occurs at least once without a nearby negation."""
+    return bool(affirmative_positions(text, pattern))
+
+
+def affirmative_action(text: str, action: str) -> bool:
+    pattern = ACTION_PATTERNS.get(action)
+    return bool(pattern) and affirmative_match(text, pattern)
 
 
 def _pick(d: dict[str, Any], *names: str, default: Any = None) -> Any:
@@ -120,21 +182,57 @@ _NON_MESSAGE_TEXT_KEYS = (
     "messageText", "customer_message", "customerMessage", "description", "content",
     "content_text",
 )
+_TEXT_KEYS = _NON_MESSAGE_TEXT_KEYS + ("message",)
 
 
-def _generic_wrapper_is_ticket(value: dict[str, Any]) -> bool:
+def _find_ticket_text(value: Any, depth: int = 0, *, allow_message: bool = False) -> str:
+    """Bounded search for customer text inside nested ticket containers.
+
+    Only recognised text keys and ticket-ish containers are followed; arbitrary
+    scalars are never turned into text.
+    """
+    if depth > 4:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in _TEXT_KEYS:
+            if key == "message" and not allow_message:
+                continue
+            if key in value:
+                found = _find_ticket_text(value[key], depth + 1, allow_message=allow_message)
+                if found:
+                    return found
+        for key in ("messages", "ticket", "data", "result", "response", "payload"):
+            val = value.get(key)
+            if isinstance(val, (dict, list)):
+                found = _find_ticket_text(val, depth + 1, allow_message=allow_message)
+                if found:
+                    return found
+        return ""
+    if isinstance(value, list):
+        for item in value[:10]:
+            found = _find_ticket_text(item, depth + 1, allow_message=allow_message)
+            if found:
+                return found
+    return ""
+
+
+def _generic_wrapper_is_ticket(value: dict[str, Any], *, allow_message: bool = False) -> bool:
     """Whether a generic envelope carries ticket data rather than an error message.
 
     A lone ``message`` under ``result``/``data``/... is envelope text (often an
     error), not the customer's words. Ticket context or an explicit text field
-    makes it safe to merge.
+    makes it safe to merge. ``allow_message`` is set only when the caller knows
+    the response came from the helpdesk ticket read.
     """
     if any(k in value for k in _TICKET_CONTEXT_KEYS):
         return True
-    return any(value.get(k) for k in _NON_MESSAGE_TEXT_KEYS)
+    keys = _NON_MESSAGE_TEXT_KEYS + (("message",) if allow_message else ())
+    return any(value.get(k) for k in keys)
 
 
-def extract_ticket(payload: Any) -> dict[str, Any]:
+def extract_ticket(payload: Any, *, allow_message_wrapper: bool = False) -> dict[str, Any]:
     """Normalize variable ticket payload shapes into a flat dictionary."""
     if not isinstance(payload, dict):
         payload = {"body": str(payload)}
@@ -150,7 +248,8 @@ def extract_ticket(payload: Any) -> dict[str, Any]:
             elif isinstance(val, list) and val and isinstance(val[0], dict):
                 inner = val[0]
             if inner is not None:
-                if key in _GENERIC_TICKET_WRAPPERS and not _generic_wrapper_is_ticket(inner):
+                if key in _GENERIC_TICKET_WRAPPERS and not _generic_wrapper_is_ticket(
+                        inner, allow_message=allow_message_wrapper):
                     continue
                 # Drop the consumed wrapper so it cannot shadow a sibling container.
                 merged = {k: v for k, v in t.items() if k != key}
@@ -173,9 +272,13 @@ def extract_ticket(payload: Any) -> dict[str, Any]:
              or customer.get("email", "") or requester.get("email", "")
              or meta.get("customer_email", "") or meta2.get("customer_email", ""))
     subject = str(_pick(t, "subject", "title", default="") or "")
-    body = str(_pick(t, "text", "body", "body_text", "bodyText", "text_body", "textBody",
-                     "message_text", "messageText", "customer_message", "customerMessage",
-                     "description", "content", "content_text", "message", default="") or "")
+    direct = _pick(t, *_TEXT_KEYS, default="")
+    if isinstance(direct, (dict, list)):
+        body = _find_ticket_text(direct, allow_message=allow_message_wrapper)
+    else:
+        body = str(direct or "")
+    if not body:
+        body = _find_ticket_text(t, allow_message=allow_message_wrapper)
     if not body and subject:
         body = subject
     if subject and body and subject.lower() not in body.lower():
@@ -226,14 +329,16 @@ def analyze_message(text: str, structured: dict[str, Any] | None = None) -> Mess
     a.missing_parts = (bool(mp) if mp is not None else False) or bool(MISSING_RE.search(raw)) or bool(
         structured.get("incomplete")
     )
+    a.missing_item = bool(structured.get("missing_item") or MISSING_ITEM_RE.search(raw))
+    a.spoiled_item = bool(structured.get("spoiled_item") or SPOILED_RE.search(raw))
     rp = _pick(structured, "returned_part", "returnedPart", "part", "part_name", default=None)
     if rp:
         a.returned_part = str(rp)
-    a.wants_refund = bool(REFUND_RE.search(raw))
-    a.wants_credit = bool(CREDIT_RE.search(raw))
-    a.wants_exchange = bool(EXCHANGE_RE.search(raw))
-    a.accept_credit = bool(ACCEPT_CREDIT_RE.search(raw))
-    a.accept_exchange = bool(ACCEPT_EXCHANGE_RE.search(raw))
+    a.wants_refund = affirmative_action(raw, "refund")
+    a.wants_credit = affirmative_action(raw, "credit")
+    a.wants_exchange = affirmative_action(raw, "exchange")
+    a.accept_credit = affirmative_match(raw, ACCEPT_CREDIT_RE)
+    a.accept_exchange = affirmative_match(raw, ACCEPT_EXCHANGE_RE)
     a.decline_replacement = bool(DECLINE_REPLACEMENT_RE.search(raw))
     # Used non-defect detection, careful with negations.
     if USED_RE.search(raw) and not a.defect and not UNUSED_RE.search(raw):

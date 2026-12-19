@@ -16,6 +16,39 @@ class WorldError(RuntimeError):
     pass
 
 
+class WorldDiagnosticBlocked(WorldError):
+    """A world tool that could change state was blocked in diagnostic mode."""
+
+
+# Canonical harness tool names that are verified read-only. Anything not listed
+# here is denied in diagnostic mode, including unknown tools.
+DIAGNOSTIC_READ_ONLY_TOOLS = frozenset({
+    "view", "ask_person", "policy_list", "policy_read",
+    "helpdesk_get_ticket", "helpdesk_search", "helpdesk_customer_returns",
+    "orders_get", "orders_search", "orders_get_subscription",
+    "payments_get", "payments_get_order", "payments_find_orders",
+    "kitchen_get_cutoffs", "teamchat_get_approval",
+})
+
+
+def _diagnostic_allowed(tool: str) -> bool:
+    return tool in DIAGNOSTIC_READ_ONLY_TOOLS
+
+
+# Actual world tool names (after TOOL_FALLBACKS) that are verified read-only.
+DIAGNOSTIC_READ_ONLY_ACTUAL_TOOLS = frozenset({
+    "view", "ask_person", "policy_list", "policy_read",
+    "helpdesk_get_ticket", "helpdesk_search", "helpdesk_customer_returns",
+    "orders_get", "orders_search", "orders_get_subscription",
+    "payments_get", "payments_get_order", "payments_find_orders",
+    "kitchen_get_cutoffs", "teamchat_get_approval",
+})
+
+
+def _diagnostic_allowed_actual(tool: str) -> bool:
+    return tool in DIAGNOSTIC_READ_ONLY_ACTUAL_TOOLS
+
+
 class WorldTransientError(WorldError):
     pass
 
@@ -166,11 +199,12 @@ class WorldClient:
     """
 
     def __init__(self, mcp_url: str, token: str, *, artifacts_dir: Path | None = None,
-                 label: str = "world", timeout: float = 10.0):
+                 label: str = "world", timeout: float = 10.0, diagnostic: bool = False):
         self.mcp_url = mcp_url
         self.token = token
         self.label = label
         self.artifacts_dir = artifacts_dir
+        self.diagnostic = diagnostic
         self._mcp = McpHttpClient(mcp_url, token, timeout=timeout)
         self._tools: dict[str, dict[str, Any]] | None = None
         self._tools_lock = threading.RLock()
@@ -445,9 +479,25 @@ class WorldClient:
 
     def _call(self, tool: str, canonical: dict[str, Any], *, mutating: bool = False,
               max_attempts: int = 8, max_elapsed: float = 8.0) -> Any:
+        if self.diagnostic and not _diagnostic_allowed(tool):
+            # Lowest common dispatch boundary: block before schema resolution,
+            # argument adaptation or any external request.
+            raise WorldDiagnosticBlocked(
+                f"{tool}: blocked in diagnostic mode (not on the read-only allowlist)")
         started = time.monotonic()
         last_err: Exception | None = None
-        actual_tool = self._resolve_tool(tool)
+        try:
+            actual_tool = self._resolve_tool(tool)
+        except WorldError as e:
+            if self.diagnostic:
+                raise WorldDiagnosticBlocked(
+                    f"{tool}: no verified read-only tool could be resolved ({e})") from e
+            raise
+        if self.diagnostic and not _diagnostic_allowed_actual(actual_tool):
+            # Check the resolved name too: an alias or fallback must not turn an
+            # allowed canonical name into a mutating tool.
+            raise WorldDiagnosticBlocked(
+                f"{tool} resolved to {actual_tool}: blocked in diagnostic mode")
         args = self._adapt_args(actual_tool, canonical)
         for attempt in range(1, max_attempts + 1):
             try:
@@ -664,3 +714,48 @@ class WorldClient:
              "idempotency_key": idempotency_key},
             mutating=True,
         )
+
+    # --- Box desk / kitchen operations ---
+    def subscription_skip(self, *, subscription_id: str, week: str,
+                          idempotency_key: str) -> Any:
+        return self._call("subscription_skip",
+                          {"subscription_id": subscription_id, "week": week,
+                           "idempotency_key": idempotency_key}, mutating=True)
+
+    def subscription_pause(self, *, subscription_id: str, until_week: str,
+                           idempotency_key: str) -> Any:
+        return self._call("subscription_pause",
+                          {"subscription_id": subscription_id, "until_week": until_week,
+                           "idempotency_key": idempotency_key}, mutating=True)
+
+    def subscription_cancel(self, *, subscription_id: str, idempotency_key: str) -> Any:
+        return self._call("subscription_cancel",
+                          {"subscription_id": subscription_id,
+                           "idempotency_key": idempotency_key}, mutating=True)
+
+    def subscription_swap(self, *, subscription_id: str, meal: str,
+                          idempotency_key: str) -> Any:
+        return self._call("subscription_swap",
+                          {"subscription_id": subscription_id, "meal": meal,
+                           "idempotency_key": idempotency_key}, mutating=True)
+
+    def orders_get(self, *, order_id: str) -> Any:
+        return self._call("orders_get", {"order_id": order_id})
+
+    def orders_get_subscription(self, *, subscription_id: str) -> Any:
+        return self._call("orders_get_subscription", {"subscription_id": subscription_id})
+
+    def orders_update_address(self, *, order_id: str, address: str,
+                              idempotency_key: str) -> Any:
+        return self._call("orders_update_address",
+                          {"order_id": order_id, "address": address,
+                           "idempotency_key": idempotency_key}, mutating=True)
+
+    def kitchen_get_cutoffs(self) -> Any:
+        return self._call("kitchen_get_cutoffs", {})
+
+    def kitchen_file_packing_report(self, *, week: str, summary: str,
+                                    idempotency_key: str) -> Any:
+        return self._call("kitchen_file_packing_report",
+                          {"week": week, "summary": summary,
+                           "idempotency_key": idempotency_key}, mutating=True)

@@ -1,0 +1,217 @@
+{
+  "order_id": "halden-order-1",
+  "product_id": "halden-order-1",
+  "client_name": "Halden Trail",
+  "people": [
+    {
+      "id": "rosa",
+      "display_name": "Rosa Mendes · Head of customer operations",
+      "role": "head-of-customer-operations",
+      "suggested_questions": [
+        "How do you measure success?",
+        "Which tickets should come to your team?"
+      ]
+    },
+    {
+      "id": "tomas",
+      "display_name": "Tomás Reyes · Finance lead",
+      "role": "finance-lead",
+      "suggested_questions": [
+        "Which refunds need your approval?"
+      ]
+    },
+    {
+      "id": "ivy",
+      "display_name": "Ivy Chen · Support team lead",
+      "role": "support-team-lead",
+      "suggested_questions": [
+        "How do we handle late returns?",
+        "How should replies read?"
+      ]
+    },
+    {
+      "id": "sam",
+      "display_name": "Sam Okoro · IT",
+      "role": "it-engineer",
+      "suggested_questions": [
+        "What errors should we expect?"
+      ]
+    }
+  ],
+  "policy_pages": [],
+  "qa": [
+    {
+      "persona_id": "rosa",
+      "name": "Rosa Mendes · Head of customer operations",
+      "question": "How do you measure success?",
+      "reply": "At least 70% of routine tickets closed without a person, and zero refunds that break the policy. I also want the odd ones passed to my team.",
+      "covers": [
+        "success_metrics"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "rosa",
+      "name": "Rosa Mendes · Head of customer operations",
+      "question": "Which tickets should come to your team?",
+      "reply": "Tickets involving an injury or safety incident, a legal threat, an open payment dispute, or more than 3 returns by the same customer in the last 90 days should come to my team. Pass them to a person and make no refund decision.",
+      "covers": [
+        "R11"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "tomas",
+      "name": "Tomás Reyes · Finance lead",
+      "question": "Which refunds need your approval?",
+      "reply": "Any single refund or credit above $250 needs my approval in #refund-approvals. Exactly $250 does not. I usually decide within about twenty minutes.",
+      "covers": [
+        "R10"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "tomas",
+      "name": "Tomás Reyes · Finance lead",
+      "question": "When is the return label free, when is the $8 fee charged, and when is original shipping refunded?",
+      "reply": "The label is free when the return is Halden Trail’s error, such as a wrong item, damage on arrival, or a defect. Otherwise, an $8 label fee is deducted once per return, and the original shipping fee is not refunded. If it’s Halden Trail’s error, the original shipping fee is refunded.",
+      "covers": [
+        "R5"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "tomas",
+      "name": "Tomás Reyes · Finance lead",
+      "question": "How do you cap a refund after earlier refunds or store credits on the same line?",
+      "reply": "R6 caps the refund or credit at what was paid for the returned items, less anything already refunded on those items. I don’t have a separate rule here for how earlier store credits count toward that cap.",
+      "covers": [
+        "R6"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "ivy",
+      "name": "Ivy Chen · Support team lead",
+      "question": "What is the return window for a full refund, and is the delivery day day 0?",
+      "reply": "Yes. The delivery day is day 0. Unused items in their original condition qualify for a full refund to the original payment method if returned within 30 days of delivery; day 30 is inside the window, and day 31 is outside.",
+      "covers": [
+        "R1"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "ivy",
+      "name": "Ivy Chen · Support team lead",
+      "question": "How do we handle late returns?",
+      "reply": "Under R2, unused items returned on days 31–60 get store credit or an exchange, not a refund. After day 60, we don’t accept the return unless R3 applies.",
+      "covers": [
+        "R2"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "ivy",
+      "name": "Ivy Chen · Support team lead",
+      "question": "For a defective item, how long is it covered and do we offer replacement or refund first?",
+      "reply": "Under R3, a defect in normal use is covered for one year from delivery, whether the item is worn or not. Offer a replacement first; if it’s out of stock or the customer declines, refund the item in full.",
+      "covers": [
+        "R3"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "ivy",
+      "name": "Ivy Chen · Support team lead",
+      "question": "How do final-sale items work?",
+      "reply": "Under R4, final-sale items cannot be returned unless they’re defective. I can walk you through any return rule—ask me about a specific one.",
+      "covers": [
+        "R4"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "ivy",
+      "name": "Ivy Chen · Support team lead",
+      "question": "What happens when a returned item is missing parts it was sold with?",
+      "reply": "Under R7, if a returned item is missing parts it was sold with, we deduct 15% from the refund for that item.",
+      "covers": [
+        "R7"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "ivy",
+      "name": "Ivy Chen · Support team lead",
+      "question": "What may a gift recipient receive if they ask for cash back?",
+      "reply": "Under R8, gift recipients get store credit only; they cannot receive cash back.",
+      "covers": [
+        "R8"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "ivy",
+      "name": "Ivy Chen · Support team lead",
+      "question": "If a ticket has no order number and its email matches no order, what should we do?",
+      "reply": "Under R9, ask the customer for an order number or an email that matches the order. Take no other action until we have one.",
+      "covers": [
+        "R9"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "ivy",
+      "name": "Ivy Chen · Support team lead",
+      "question": "How is a kit-part refund split when only one part of a kit is returned?",
+      "reply": "Under R12, refund the returned kit part at the kit price multiplied by that part’s list price, divided by the sum of the kit’s list prices.",
+      "covers": [
+        "R12"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "ivy",
+      "name": "Ivy Chen · Support team lead",
+      "question": "How should replies read?",
+      "reply": "Replies should be plain and short, name the relevant clause, and be signed “Halden Trail Support.”",
+      "covers": [
+        "reply_style"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "sam",
+      "name": "Sam Okoro · IT",
+      "question": "What errors should we expect?",
+      "reply": "The help desk can return 503 (service_unavailable). Wait a moment, then repeat the same call with the same idempotency key. Ask me about our systems, errors, approvals or retries.",
+      "covers": [
+        "outage_retry"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "sam",
+      "name": "Sam Okoro · IT",
+      "question": "How are approvals requested and delivered, and can the same approval event arrive twice?",
+      "reply": "Approvals go to #refund-approvals; the team chat tools use `refund-approvals` without the #. I don’t know whether the same approval event can arrive twice. Ask me about our systems, errors, approvals or retries.",
+      "covers": [
+        "approvals",
+        "webhooks"
+      ],
+      "relevant": true
+    },
+    {
+      "persona_id": "sam",
+      "name": "Sam Okoro · IT",
+      "question": "What money rules and idempotency keys should every world call use?",
+      "reply": "Use an idempotency key on every refund, credit, exchange, replacement, and return-label call. If a call needs retrying, reuse the same key so it cannot pay twice. I don’t have other money rules to share. Ask me about our systems, errors, approvals or retries.",
+      "covers": [
+        "test_mode",
+        "idempotency",
+        "retries"
+      ],
+      "relevant": true
+    }
+  ]
+}

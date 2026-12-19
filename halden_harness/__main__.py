@@ -15,9 +15,18 @@ from .store import Store
 from .util import redact
 
 
-def build_app(settings):
-    store = Store(settings.db_path)
-    orch = Orchestrator(store, settings.artifacts_dir)
+def build_app(settings, *, diagnostic: bool = False):
+    if diagnostic:
+        # Keep diagnostic writes out of the business database and artifacts.
+        db_path = settings.data_dir / "diagnostic.sqlite3"
+        artifacts_dir = settings.artifacts_dir / "diagnostic"
+    else:
+        db_path = settings.db_path
+        artifacts_dir = settings.artifacts_dir
+    store = Store(db_path, diagnostic=diagnostic)
+    orch = Orchestrator(store, artifacts_dir, diagnostic=diagnostic,
+                        product_repos_dir=settings.workdir,
+                        product_git_remote=settings.git_remote)
     contract = FactoryContract(store, orch)
     return store, orch, contract
 
@@ -45,6 +54,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--transport", choices=["relay", "https"], default="relay",
                         help="relay (default, connects out to Sim Hours) or https (local MCP/webhook server)")
     parser.add_argument("--check-config", action="store_true", help="validate configuration and exit")
+    parser.add_argument("--review", choices=["list", "show", "approve", "reject"],
+                        help="operator review of a held client change")
+    parser.add_argument("--order", default="", help="change order id for --review show/approve/reject")
+    parser.add_argument("--reviewer", default="", help="reviewer name recorded on approve/reject")
+    parser.add_argument("--reason", default="", help="review note recorded on approve/reject")
+    parser.add_argument("--diagnostic", action="store_true",
+                        help="read-only mode: only allowlisted world tools; no mutations")
     args = parser.parse_args(argv)
     settings = load_settings()
 
@@ -62,11 +78,42 @@ def main(argv: list[str] | None = None) -> int:
             "missing": missing,
             "db_path": str(settings.db_path),
             "artifacts_dir": str(settings.artifacts_dir),
+            "host": settings.host,
+            "port": settings.port,
+            # Booleans only: never echo keys, tokens, URLs or remotes.
+            "model_openai_base_url_configured": bool(settings.model_openai_base_url),
+            "model_anthropic_base_url_configured": bool(settings.model_anthropic_base_url),
+            "model_api_key_configured": bool(settings.model_api_key),
+            "budget_usd_configured": settings.budget_usd is not None,
+            "git_remote_configured": bool(settings.git_remote),
+            "workdir_configured": settings.workdir is not None,
+            "diagnostic": args.diagnostic,
+            "errors": list(settings.config_errors),
         }))
-        return 0 if not missing else 2
+        return 0 if not missing and not settings.config_errors else 2
 
-    store, orch, contract = build_app(settings)
+    if args.diagnostic and args.review in ("approve", "reject"):
+        print(json.dumps({"error": "diagnostic mode cannot approve, reject or activate client rules"}))
+        return 2
+
+    if args.review:
+        from .review import run_review_command
+        return run_review_command(args.review, store=Store(settings.db_path),
+                                  order_id=args.order, reviewer=args.reviewer,
+                                  reason=args.reason)
+
+    if settings.config_errors:
+        for error in settings.config_errors:
+            print(f"[harness] configuration warning: {error}", file=sys.stderr)
+        if args.transport == "https":
+            print("[harness] refusing to start the HTTP front door with invalid configuration",
+                  file=sys.stderr)
+            return 2
+
+    store, orch, contract = build_app(settings, diagnostic=args.diagnostic)
     print(f"[harness] contract_version=1 db={settings.db_path} artifacts={settings.artifacts_dir}")
+    if args.diagnostic:
+        print("[harness] DIAGNOSTIC mode: world mutations are blocked; only read-only tools are allowed")
     resumed = resume_orders(store, orch)
     if resumed:
         print(f"[harness] resumed {resumed} unfinished order(s)")

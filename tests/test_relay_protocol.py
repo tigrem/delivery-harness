@@ -257,7 +257,7 @@ class RelayProtocolTests(unittest.TestCase):
             self.assertEqual(len(ws.refunds), 1)
             self.assertEqual(ws.refunds[0]["amount"], "172.00")
 
-            # A change text with no recognisable policy fields still bumps version safely.
+            # A change text with no recognisable policy fields is not applied or reported.
             res = fx.call("submit_order", {
                 "order_id": "change-unknown", "run_id": "run-1", "kind": "change",
                 "product_id": "order-halden-1", "client_name": "Halden Trail",
@@ -265,10 +265,22 @@ class RelayProtocolTests(unittest.TestCase):
                 "virtual_now": "2026-12-14T15:00:00Z",
             })
             self.assertTrue(res["accepted"])
-            row = fx.wait_order("change-unknown", "live")
-            self.assertEqual(row["release_version"], "1.1.0")
-            self.assertEqual(len(ws.change_reports), 1)
+            fx.wait_until(
+                lambda: (fx.store.get_change_order("change-unknown") or {}).get("state") == "needs_review",
+                message="unrecognized change was not held for review",
+            )
+            row = fx.store.get_order("change-unknown")
+            self.assertEqual(row["state"], "deploying")
+            self.assertEqual(row["stage"], "change_needs_review")
+            self.assertIsNone(row["release_version"])
+            change = fx.store.get_change_order("change-unknown")
+            self.assertEqual(json.loads(change["parsed_json"])["recognized"], False)
+            self.assertEqual(len(ws.change_reports), 0)
             active = fx.store.active_policy("order-halden-1")
+            self.assertEqual(active["version"], "1.0.0")
+            candidate = fx.store.query_one(
+                "SELECT * FROM policies WHERE product_id='order-halden-1' AND version='1.1.0'")
+            self.assertEqual(candidate["active"], 0)
             cfg = json.loads(active["config_json"])
             self.assertEqual(float(cfg["approval_threshold"]), 250.0)
             self.assertEqual(float(cfg["late_credit_bonus_rate"]), 0.0)

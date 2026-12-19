@@ -7,14 +7,18 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
-from .analysis import MessageAnalysis, analyze_message, extract_ticket
+from .analysis import (
+    MessageAnalysis, REFUND_RE, affirmative_action, affirmative_match,
+    affirmative_positions, analyze_message, extract_ticket,
+)
 from .policy import (
-    Decision, Order, PolicyConfig, analyze_order_request, fmt_money, normalize_order,
+    Decision, MISSING_ITEM_APPROVAL, Order, PolicyConfig, SPOILED_ITEM_PHOTO_CARD_REFUND,
+    analyze_order_request, find_client_rule, fmt_money, normalize_order,
 )
 from .store import Store
-from .util import D, json_dumps, money, stable_key, utc_now_iso
+from .util import D, fmt_amount, json_dumps, money, stable_key, utc_now_iso
 from .world import (
-    WorldClient, WorldError, WorldToolError, WorldTransientError,
+    WorldClient, WorldDiagnosticBlocked, WorldError, WorldToolError, WorldTransientError,
 )
 
 
@@ -365,37 +369,163 @@ def _extract_approval_id(result: Any) -> str:
     return candidates[0] if len(candidates) == 1 else ""
 
 
-def _normalize_amount(raw: Any) -> Decimal | None:
-    if raw is None or raw == "":
-        return None
-    try:
-        return money(raw)
-    except Exception:
-        return None
+_APPROVAL_HINT_PATTERNS = {
+    "ticket_id": re.compile(r"\bticket\s*(?:id)?\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9_.:-]*)", re.I),
+    "order_id": re.compile(r"\border\s*(?:id)?\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9_.:-]*)", re.I),
+    "line_id": re.compile(r"\bline\s*(?:id)?\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9_.:-]*)", re.I),
+}
 
 
-def _approval_amount_matches(raw: Any, stored: Decimal, ctx: dict[str, Any]) -> bool:
-    """Compare an approval event amount with the locally stored major-unit amount.
+_ACTION_HINT_PATTERNS = (
+    ("credit", re.compile(r"\b(?:store\s+credit|credit)\b", re.I)),
+    ("refund", re.compile(r"\brefund\b", re.I)),
+)
 
-    New approvals store ``amount_minor`` from the world's documented minor-unit
-    contract. Legacy rows fall back to the exactly-100x cents interpretation,
-    combined with an exact summary match and a unique candidate.
+
+def _approval_subject_hints(subject: str) -> dict[str, str]:
+    """Pull ticket/order/line identifiers out of an approval subject.
+
+    Subjects are generated from the summary we sent to the world, so these are
+    our own stable identifiers rather than arbitrary customer text.
     """
+    text = str(subject or "")
+    hints: dict[str, str] = {}
+    for name, pattern in _APPROVAL_HINT_PATTERNS.items():
+        m = pattern.search(text)
+        if m:
+            value = m.group(1).rstrip(".,;:")
+            # Ignore ordinary prose ("in order to refund", "line item"): real
+            # identifiers contain a digit, hyphen, underscore or dot.
+            if re.search(r"[0-9_.-]", value):
+                hints[name] = value
+    if hints:
+        actions = {name for name, pattern in _ACTION_HINT_PATTERNS if pattern.search(text)}
+        if len(actions) == 1:
+            hints["action"] = actions.pop()
+    return hints
+
+
+def _approval_hints_match(hints: dict[str, str], ctx: dict[str, Any],
+                          row: dict[str, Any]) -> bool:
+    """True when every identifier named by the event is present and agrees.
+
+    A candidate that lacks an identifier the event provides is rejected: it is
+    not enough to match a subset of the available identity evidence.
+    """
+    matched = False
+    for name in ("ticket_id", "order_id", "line_id"):
+        wanted = hints.get(name)
+        if not wanted:
+            continue
+        have = str(ctx.get(name) or row.get(name) or "").strip()
+        if not have:
+            return False
+        if have.lower() != wanted.lower():
+            return False
+        matched = True
+    wanted_action = hints.get("action")
+    if wanted_action:
+        have_action = str(ctx.get("action_type") or "").strip().lower()
+        # Action is a veto, not a standalone identity: never settle a refund
+        # with a credit approval (or vice versa).
+        if have_action and have_action != wanted_action:
+            return False
+    return matched
+
+
+_CURRENCY_SYMBOLS = {"\u20ac": "EUR", "$": "USD", "\u00a3": "GBP"}
+_CURRENCY_WORDS = {"eur": "EUR", "usd": "USD", "gbp": "GBP"}
+
+
+def _parse_amount(raw: Any) -> tuple[Decimal | None, str, bool]:
+    """(value, stated currency, has_fraction).
+
+    Currency is "" when the value does not state one; ``has_fraction`` is true
+    when the text carries a decimal fraction, which establishes major units.
+    Conflicting symbols, malformed values, negatives and ambiguous comma
+    decimals are rejected.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None, "", False
+    if isinstance(raw, (int, float, Decimal)):
+        text = str(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+    else:
+        return None, "", False
+    if not text:
+        return None, "", False
+    currencies = {_CURRENCY_SYMBOLS[s] for s in _CURRENCY_SYMBOLS if s in text}
+    currencies |= {_CURRENCY_WORDS[w] for w in _CURRENCY_WORDS
+                   if re.search(rf"\b{w}\b", text, re.I)}
+    if len(currencies) > 1:
+        return None, "", False
+    currency = next(iter(currencies), "")
+    cleaned = text
+    for symbol in _CURRENCY_SYMBOLS:
+        cleaned = cleaned.replace(symbol, "")
+    cleaned = re.sub(r"\b(?:EUR|USD|GBP)\b", "", cleaned, flags=re.I).strip()
+    if (not cleaned or cleaned[0] in "+-"
+            or (cleaned.startswith("(") and cleaned.endswith(")"))):
+        return None, "", False
+    if "," in cleaned:
+        # Only a thousands separator is accepted; "25,00" is ambiguous.
+        if not re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?", cleaned):
+            return None, "", False
+        cleaned = cleaned.replace(",", "")
+    if not re.fullmatch(r"\d+(?:\.\d{1,2})?", cleaned):
+        return None, "", False
+    return Decimal(cleaned), currency, "." in cleaned
+
+
+def _normalize_amount(raw: Any, event_currency: str = "") -> Decimal | None:
+    value, currency, _ = _parse_amount(raw)
+    if value is None:
+        return None
+    if currency and event_currency and currency != event_currency.strip().upper():
+        return None
+    return value
+
+
+def _approval_amount_matches(raw: Any, stored: Decimal, ctx: dict[str, Any],
+                             event_currency: str = "") -> bool:
+    """Compare an approval event amount and currency with the stored request.
+
+    A currency-marked or fractional amount is a major-unit value and is never
+    reinterpreted as minor units. Client-rule approvals require explicitly
+    established major units: the legacy Halden integer heuristic is never used
+    for them, and a missing amount fails closed.
+    """
+    client_rule = bool(ctx.get("client_rule_id"))
     if raw is None or raw == "":
-        return True
-    event_amount = _normalize_amount(raw)
-    if event_amount is None:
+        # approval.decided documents an amount; only legacy Halden flows keep
+        # the lenient settlement of the persisted request amount.
+        return not client_rule
+    value, value_currency, has_fraction = _parse_amount(raw)
+    if value is None:
         return False
-    if event_amount == stored:
+    field_currency = str(event_currency or "").strip().upper()
+    if value_currency and field_currency and value_currency != field_currency:
+        return False
+    effective = value_currency or field_currency
+    request_currency = str(ctx.get("currency") or "").strip().upper()
+    if effective and request_currency and effective != request_currency:
+        return False
+    if client_rule:
+        # Units must be explicit; never guess major vs minor for a client rule.
+        return bool(has_fraction) and value == stored
+    if value == stored:
         return True
+    if value_currency or has_fraction:
+        return False
     stored_minor = ctx.get("amount_minor")
     if stored_minor is not None:
         try:
-            if int(event_amount) == int(stored_minor):
+            if int(value) == int(stored_minor):
                 return True
         except Exception:
             pass
-    return money(event_amount / 100) == stored
+    return money(value / 100) == stored
 
 
 def _replacement_out_of_stock(result: Any) -> bool:
@@ -428,14 +558,16 @@ def _replacement_out_of_stock(result: Any) -> bool:
     return False
 
 
-def _merge_ticket(payload_ticket: dict[str, Any], got: dict[str, Any]) -> dict[str, Any]:
+def _merge_ticket(payload_ticket: dict[str, Any], got: Any) -> dict[str, Any]:
     merged = dict(payload_ticket)
-    got_t = extract_ticket(got)
+    # This is the helpdesk ticket read, so a bare ``message`` wrapper is text.
+    got_t = extract_ticket(got, allow_message_wrapper=True)
     # The contract-check helpdesk ticket exposes `text`; older worlds may use
     # `body` or a nested `ticket` object. extract_ticket handles both shapes.
     if not merged.get("body") and got_t.get("body"):
         merged["body"] = got_t["body"]
-        merged["text"] = got_t["text"]
+        if not merged.get("text"):
+            merged["text"] = got_t["text"]
     if not merged.get("text") and got_t.get("text"):
         merged["text"] = got_t["text"]
     if not merged.get("subject") and got_t.get("subject"):
@@ -457,6 +589,29 @@ def _merge_ticket(payload_ticket: dict[str, Any], got: dict[str, Any]) -> dict[s
         merged_raw.update(merged.get("raw") or {})
         merged["raw"] = merged_raw
     return merged
+
+
+def _structure_summary(value: Any, depth: int = 0, budget: list[int] | None = None) -> Any:
+    """Describe a response's structure - types, lengths and keys, never values."""
+    if budget is None:
+        budget = [200]
+    budget[0] -= 1
+    if budget[0] < 0:
+        return "truncated"
+    if depth >= 3:
+        return type(value).__name__
+    if isinstance(value, dict):
+        entries = list(value.items())[:20]
+        return {
+            "type": "dict",
+            "keys": sorted(str(k) for k, _ in entries),
+            "nested": {str(k): _structure_summary(v, depth + 1, budget)
+                       for k, v in entries if isinstance(v, (dict, list))},
+        }
+    if isinstance(value, list):
+        return {"type": "list", "len": len(value),
+                "items": [_structure_summary(v, depth + 1, budget) for v in value[:3]]}
+    return type(value).__name__
 
 
 def _minor_units_to_money(value: Any) -> Decimal | None:
@@ -557,74 +712,310 @@ def _order_from_payments_get(result: Any, *, order_id: str, customer_email: str 
     return normalize_order(raw_order)
 
 
-def _requested_refund(text: str) -> tuple[str, Decimal | None]:
-    """Read an explicit refund/credit request from ticket text for minimal worlds.
+_CREDIT_INTENT_RE = re.compile(r"\b(?:store\s+credit|credit\b(?!\s+card))", re.I)
+_NUM = r"([0-9][0-9,]*(?:\.[0-9]{1,2})?)"
+_AMOUNT_RE = re.compile(
+    r"(?:\$|usd\s*|eur\s*|gbp\s*|£|€)\s*" + _NUM
+    + r"|" + _NUM + r"\s*(?:dollars?|usd|eur|gbp|pounds?)"
+    + r"|\b(?:refund|credit|reimburse|send|give|return)\b\s*"
+      r"(?:of|for|amount|total|the amount)?\s*[:=-]?\s*" + _NUM + r"\b",
+    re.I,
+)
+_REQUEST_MARKER_RE = re.compile(
+    r"\b(?:please|kindly|i(?:'d| would)? (?:like|want|need)|can you|could you|would you|"
+    r"give|send|issue|process|go ahead|refund me|credit me|want|need|wants|needs|likes)\b",
+    re.I,
+)
+_IMPERATIVE_RE = re.compile(
+    r"^(?:please\s+|kindly\s+)?(?:refund|credit|reimburse|send|give|issue|process)\b", re.I)
+_EXPLANATORY_RE = re.compile(
+    r"\b(?:explain|explanation|clarify|wondering|want to know|question|"
+    r"what (?:is|are|does|do)|how (?:does|do|is|are)|tell me about)\b", re.I)
+_COMPLETED_RE = re.compile(
+    r"\b(?:was|were|has been|have been|had been|already)\s+(?:already\s+)?"
+    r"(?:refunded|credited|exchanged|paid|processed)\b"
+    r"|\b(?:refund|credit|exchange)\s+(?:arrived|went through|was processed|has processed|"
+    r"is complete|completed)\b",
+    re.I,
+)
 
-    Customer text is untrusted data, but this product (the contract-check shop)
-    is asked to refund what each ticket asks for. Amounts are still capped by the
-    order's remaining balance before any money call. Order/ticket ids embedded in
-    the text are not mistaken for money amounts.
+
+def _amounts_in(text: str) -> list[Decimal]:
+    out: list[Decimal] = []
+    for m in _AMOUNT_RE.finditer(text or ""):
+        raw = next((g for g in m.groups() if g), None)
+        if raw is None:
+            continue
+        try:
+            value = money(raw.replace(",", ""))
+        except Exception:
+            continue
+        if value not in out:
+            out.append(value)
+    return out
+
+
+def _sentence_bounds(text: str, index: int) -> tuple[int, int]:
+    start = max(text.rfind(ch, 0, index) for ch in ".;!?") + 1
+    m = re.search(r"[.;!?](?=\s|$)", text[index:])
+    return start, (index + m.start() if m else len(text))
+
+
+_COMPONENT_RE = re.compile(r"\b(?:shipping|postage|label|tax|fees?)\b", re.I)
+_COMPONENT_DETAIL_RE = re.compile(r"^\s*(?:which|that|it)\b", re.I)
+
+
+def _component_refund_amount(low: str, pos: int, clause_start: int,
+                             sent_end: int) -> tuple[bool, Decimal | None]:
+    """(component named, confidently associated amount).
+
+    A component-specific request (shipping, label, tax, fee) may only use an
+    amount from its own clause or from a directly descriptive clause such as
+    "which was €20". An unrelated amount later in the sentence is not reused.
+    """
+    if not _COMPONENT_RE.search(low[clause_start:sent_end]):
+        return False, None
+    tail = low[pos:sent_end]
+    comma = tail.find(",")
+    local_end = pos + comma if comma != -1 else sent_end
+    candidates = _amounts_in(low[pos:local_end])
+    for segment in low[local_end:sent_end].split(","):
+        if _COMPONENT_DETAIL_RE.match(segment.strip()):
+            candidates.extend(_amounts_in(segment))
+    unique = list(dict.fromkeys(candidates))
+    return True, (unique[0] if len(unique) == 1 else None)
+
+
+def _requested_refund(text: str) -> tuple[str, Decimal | None, bool]:
+    """Classify a minimal-world money message as (action, amount, clear).
+
+    ``clear`` is false for negated, completed, explanatory or ambiguous text;
+    the caller must then clarify without moving money. An amount never makes an
+    ambiguous message actionable on its own. Customer text stays untrusted data.
     """
     low = (text or "").lower()
-    credit_word = bool(re.search(r"\bstore\s+credit\b", low)) or bool(
-        re.search(r"\bcredit\b(?!\s+card)", low)
-    )
-    is_credit = credit_word and not re.search(r"\brefund\b", low)
-    action = "credit" if is_credit else "refund"
-    wants_money = bool(re.search(r"\b(refund|credit|reimburse|money back|cash back)\b", low))
-    if not wants_money:
-        return action, None
-    num = r"([0-9][0-9,]*(?:\.[0-9]{1,2})?)"
+    mentions: list[tuple[int, str]] = []
+    for name, pattern in (("refund", REFUND_RE), ("credit", _CREDIT_INTENT_RE)):
+        for pos in affirmative_positions(low, pattern):
+            mentions.append((pos, name))
+    mentions.sort()
+    all_amounts = _amounts_in(low)
+    clear: list[tuple[str, Decimal | None]] = []
+    for pos, name in mentions:
+        sent_start, sent_end = _sentence_bounds(low, pos)
+        sentence = low[sent_start:sent_end]
+        clause_start = max(
+            [sent_start] + [i + 1 for i, ch in enumerate(low[sent_start:pos], sent_start)
+                            if ch == ","]
+        )
+        clause = low[clause_start:sent_end].strip()
+        imperative = bool(_IMPERATIVE_RE.match(clause))
+        marker = bool(_REQUEST_MARKER_RE.search(clause))
+        if not (imperative or marker):
+            continue
+        if _EXPLANATORY_RE.search(sentence) and not imperative:
+            continue
+        if _COMPLETED_RE.search(sentence) and not imperative:
+            continue
+        component, component_amount = _component_refund_amount(
+            low, pos, clause_start, sent_end)
+        if component:
+            if component_amount is None:
+                continue
+            amount = component_amount
+        else:
+            scope_amounts = _amounts_in(low[pos:sent_end])
+            if len(scope_amounts) > 1:
+                continue
+            amount = scope_amounts[0] if scope_amounts else None
+            if amount is None and all_amounts:
+                # An amount exists elsewhere (often a negated clause): do not
+                # assume the remaining balance.
+                continue
+        candidate = ("credit" if name == "credit" else "refund", amount)
+        if candidate not in clear:
+            clear.append(candidate)
+    if len(clear) == 1:
+        return clear[0][0], clear[0][1], True
+    return "refund", None, False
 
-    def parse(raw: str) -> Decimal | None:
+
+_REMEDY_RE = re.compile(r"\b(?:replace|replacement|exchange|swap)\b", re.I)
+
+
+def _rich_money_block(analysis: MessageAnalysis, action: str) -> str:
+    """Why a policy refund/credit must not execute, or "" when it may.
+
+    Ticket classification only: approval settlement is a human decision and is
+    handled separately.
+    """
+    text = analysis.raw_text or ""
+    low = text.lower()
+    if action == "credit":
+        mentioned = bool(_CREDIT_INTENT_RE.search(low))
+        affirmative = analysis.wants_credit
+    else:
+        mentioned = bool(REFUND_RE.search(low))
+        affirmative = analysis.wants_refund
+    if not mentioned:
+        return ""
+    if not affirmative:
+        return "declined"
+    _, _, clear = _requested_refund(text)
+    if clear:
+        return ""
+    if _COMPLETED_RE.search(low):
+        return "completed"
+    if (_COMPONENT_RE.search(low)
+            or _EXPLANATORY_RE.search(low)
+            or re.search(r"\b(?:maybe|perhaps|might|unsure|not sure|policy|policies)\b", low, re.I)
+            or (low.rstrip().endswith("?") and not _IMPERATIVE_RE.match(low.strip()))):
+        return "ambiguous"
+    return ""
+
+
+_CURRENCY_AMOUNT_RE = re.compile(
+    r"([\u20ac$\u00a3])\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)"
+    r"|([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(eur|euros?|usd|dollars?|gbp|pounds?)",
+    re.I,
+)
+_CURRENCY_CODES = {
+    "\u20ac": "EUR", "$": "USD", "\u00a3": "GBP",
+    "eur": "EUR", "euro": "EUR", "euros": "EUR",
+    "usd": "USD", "dollar": "USD", "dollars": "USD",
+    "gbp": "GBP", "pound": "GBP", "pounds": "GBP",
+}
+
+
+def _tool_channel(channel: str) -> str:
+    """The team-chat channel identifier sent to the world.
+
+    The captured schema is an open string. Recorded Halden evidence showed the
+    tools accept the channel without the leading '#', while the configured
+    client value is kept verbatim for display and audit.
+    """
+    value = (channel or "").strip()
+    return value[1:] if value.startswith("#") else value
+
+
+def _amount_with_currency(text: str) -> tuple[Decimal | None, str]:
+    """One unambiguous (amount, currency code), or (None, "") when unclear."""
+    found: list[tuple[Decimal, str]] = []
+    for m in _CURRENCY_AMOUNT_RE.finditer(text or ""):
+        symbol = m.group(1) or m.group(4) or ""
+        raw = m.group(2) or m.group(3) or ""
+        code = _CURRENCY_CODES.get(symbol.lower()) or _CURRENCY_CODES.get(symbol, "")
         try:
-            return money(raw.replace(",", ""))
+            value = money(raw.replace(",", ""))
         except Exception:
-            return None
+            continue
+        if code and (value, code) not in found:
+            found.append((value, code))
+    if len(found) == 1:
+        return found[0]
+    return None, ""
 
-    m = re.search(r"(?:\$|usd\s*|eur\s*|gbp\s*|£|€)\s*" + num, low)
-    if m:
-        return action, parse(m.group(1))
-    m = re.search(num + r"\s*(?:dollars?|usd|eur|gbp|pounds?)\b", low)
-    if m:
-        return action, parse(m.group(1))
-    m = re.search(
-        r"\b(?:refund|credit|reimburse|send|give|return)\b\s*"
-        r"(?:of|for|amount|total|the amount)?\s*[:=-]?\s*" + num + r"\b",
-        low,
-    )
-    if m:
-        return action, parse(m.group(1))
-    # A refund request with no explicit amount asks for the remaining balance.
-    return action, None
+
+_BOX_ACTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "cancel": re.compile(r"\bcancel\b[^.!?]{0,30}\b(?:subscription|box|plan)\b", re.I),
+    "pause": re.compile(r"\bpause\b[^.!?]{0,30}\b(?:subscription|box|deliveries?|delivery|order)\b", re.I),
+    "skip": re.compile(r"\bskip\b[^.!?]{0,30}\b(?:box|week|delivery|order|subscription)\b", re.I),
+    "swap": re.compile(r"\b(?:swap|change)\b[^.!?]{0,30}\b(?:meal|box|plan)\b", re.I),
+    "address": re.compile(r"\b(?:update|change|correct|fix)\b[^.!?]{0,20}\baddress\b"
+                          r"|\bnew address\b", re.I),
+    "cutoff": re.compile(r"\b(?:move|change|update|shift|set)\b[^.!?]{0,30}\bcutoff\b"
+                         r"|\bcutoff\b[^.!?]{0,30}\b(?:move|change|update)\b", re.I),
+}
+_BOX_ACTION_ORDER = ("cancel", "pause", "skip", "swap", "address", "cutoff")
+
+_SUBSCRIPTION_ID_RE = re.compile(
+    r"\bsubscription(?:\s+(?:id|number|#))?\s*[:#-]?\s*([A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)", re.I)
+_SUBSCRIPTION_KEYS = ("subscription_id", "subscriptionId", "sub_id", "subscription")
+_WEEK_VALUE_RE = re.compile(
+    r"\bweek\s*[:#-]?\s*([0-9]{1,3}|[0-9]{4}-W[0-9]{1,2})\b|\b([0-9]{4}-W[0-9]{1,2})\b", re.I)
+_MEAL_VALUE_RE = re.compile(
+    r"\b(?:swap|change)\b[^.!?]{0,50}?\bto\s+([A-Za-z0-9][A-Za-z0-9 _-]{1,60})", re.I)
+_ADDRESS_VALUE_RE = re.compile(
+    r"\b(?:new\s+address\s*(?:is|:)?|address\s*(?:to|is|:))\s*(.{5,300})", re.I)
+
+
+def _box_actions(text: str) -> list[str]:
+    return [name for name in _BOX_ACTION_ORDER
+            if affirmative_match(text or "", _BOX_ACTION_PATTERNS[name])]
+
+
+def _subscription_id(ticket: dict[str, Any], text: str) -> str:
+    raw = ticket.get("raw") if isinstance(ticket.get("raw"), dict) else {}
+    for src in (ticket, raw):
+        for key in _SUBSCRIPTION_KEYS:
+            value = src.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    m = _SUBSCRIPTION_ID_RE.search(text or "")
+    return m.group(1) if m else ""
+
+
+def _week_value(text: str) -> str:
+    m = _WEEK_VALUE_RE.search(text or "")
+    return (m.group(1) or m.group(2) or "") if m else ""
+
+
+def _meal_value(text: str) -> str:
+    m = _MEAL_VALUE_RE.search(text or "")
+    if not m:
+        return ""
+    return re.sub(r"\s+please\b.*$", "", m.group(1), flags=re.I).strip(" .")
+
+
+def _address_value(text: str) -> str:
+    m = _ADDRESS_VALUE_RE.search(text or "")
+    if not m:
+        return ""
+    value = re.sub(r"\s+please\b.*$", "", m.group(1), flags=re.I).strip(" .")
+    return value if re.search(r"[A-Za-z]", value) else ""
+
+
+class FinancialActionConflict(WorldError):
+    """The same business action was repeated with a different amount or currency."""
+
+
+def _action_line(action_key: str) -> str:
+    """The line identity at the end of a stable action key."""
+    return str(action_key or "").rsplit("|", 1)[-1]
 
 
 class RefundDesk:
     """Halden Trail refund desk app: policy decisions, world actions, approvals."""
 
-    def __init__(self, store: Store, artifacts_dir: Path | None = None):
+    def __init__(self, store: Store, artifacts_dir: Path | None = None, *,
+                 diagnostic: bool = False):
         self.store = store
         self.artifacts_dir = artifacts_dir
+        self.diagnostic = diagnostic
 
     # ---------- world/policy helpers ----------
     def _world_for_product(self, product_id: str) -> WorldClient:
         row = self.store.query_one(
-            "SELECT world_json FROM orders WHERE product_id=? AND kind='new_product' ORDER BY created_at DESC LIMIT 1",
+            "SELECT order_id, world_json FROM orders WHERE product_id=? AND kind='new_product' ORDER BY created_at DESC LIMIT 1",
             (product_id,),
         )
         if not row:
             row = self.store.query_one(
-                "SELECT world_json FROM orders WHERE product_id=? ORDER BY created_at DESC LIMIT 1",
+                "SELECT order_id, world_json FROM orders WHERE product_id=? ORDER BY created_at DESC LIMIT 1",
                 (product_id,),
             )
-        world = json.loads(row["world_json"]) if row and row.get("world_json") else {}
+        if not row:
+            raise WorldError("no world mcp_url stored for product")
+        world = self.store.runtime_world(str(row["order_id"]), row.get("world_json"))
         mcp_url = world.get("mcp_url") or ""
         app_token = world.get("app_token") or world.get("factory_token") or ""
         if not mcp_url:
             raise WorldError("no world mcp_url stored for product")
-        return WorldClient(mcp_url, app_token, artifacts_dir=self.artifacts_dir, label="app")
+        return WorldClient(mcp_url, app_token, artifacts_dir=self.artifacts_dir,
+                           label="app", diagnostic=self.diagnostic)
 
-    def _load_policy(self, product_id: str, version: str | None = None) -> tuple[str, PolicyConfig] | None:
+    def _load_policy(self, product_id: str, version: str | None = None
+                     ) -> tuple[str, PolicyConfig, str, str, list[dict[str, Any]]] | None:
         if version:
             row = self.store.query_one(
                 "SELECT * FROM policies WHERE product_id=? AND version=?", (product_id, version)
@@ -635,7 +1026,18 @@ class RefundDesk:
             row = self.store.active_policy(product_id)
         if not row:
             return None
-        return str(row["version"]), PolicyConfig.from_dict(json.loads(row["config_json"]))
+        try:
+            record = json.loads(row["config_json"] or "{}")
+        except Exception:
+            record = {}
+        if not isinstance(record, dict):
+            record = {}
+        # Rows written before the profile was persisted are Halden-era records.
+        profile = str(record.get("client_profile") or "halden")
+        threshold_source = str(record.get("approval_threshold_source") or "engine-default")
+        client_rules = record.get("client_rules") if isinstance(record.get("client_rules"), list) else []
+        return (str(row["version"]), PolicyConfig.from_dict(record), profile, threshold_source,
+                client_rules)
 
     def _audit_artifact(self, filename: str, record: dict[str, Any]) -> None:
         if not self.artifacts_dir:
@@ -648,24 +1050,87 @@ class RefundDesk:
         except Exception:
             pass
 
+    def _log_shape(self, surface: str, value: Any, product_id: str = "") -> None:
+        """Diagnostic-only structure logging: keys and types, never values."""
+        if not self.diagnostic:
+            return
+        self.store.audit("diagnostic_shape",
+                         {"surface": surface, "structure": _structure_summary(value)},
+                         product_id=product_id)
+
     # ---------- idempotent side-effect helpers ----------
     def _do_action(self, world: WorldClient, *, action_key: str, product_id: str, order_id: str,
                    ticket_id: str, action_type: str, amount: Decimal, idempotency_key: str,
+                   claim_key: str = "",
                    fn: Callable[[], Any]) -> tuple[Any, bool]:
         """Run a world side effect at most once locally and via world idempotency key.
 
         Returns (result, executed_now). If already completed locally, returns stored result
         without calling the world again.
         """
+        if self.diagnostic:
+            self.store.audit("diagnostic_action_blocked", {"action_type": action_type},
+                             product_id=product_id, order_id=order_id)
+            raise WorldDiagnosticBlocked(f"{action_type}: blocked in diagnostic mode")
+        if action_type in ("refund", "credit"):
+            line = _action_line(action_key)
+            for other in self.store.query_all(
+                    "SELECT action_key, action_type, amount FROM financial_actions "
+                    "WHERE product_id=? AND ticket_id=? AND action_type IN ('refund','credit') "
+                    "AND action_type<>? AND status IN ('completed','pending')",
+                    (product_id, ticket_id, action_type)):
+                if _action_line(str(other.get("action_key") or "")) != line:
+                    continue
+                self.store.audit(
+                    "financial_action_conflict",
+                    {"action_type": action_type,
+                     "other_action_type": other.get("action_type"),
+                     "other_amount": other.get("amount"),
+                     "reason": "cross_action"},
+                    product_id=product_id, order_id=order_id,
+                )
+                raise FinancialActionConflict(
+                    f"{ticket_id} already has a {other.get('action_type')} action; "
+                    f"refusing a second {action_type}"
+                )
+            if claim_key:
+                # Atomic gate: a primary-key insert, not a read-then-write.
+                if self.store.claim_financial_action(claim_key, action_key, action_type) == "conflict":
+                    self.store.audit(
+                        "financial_action_conflict",
+                        {"action_type": action_type, "reason": "cross_action_claim"},
+                        product_id=product_id, order_id=order_id,
+                    )
+                    raise FinancialActionConflict(
+                        f"{ticket_id} already has a money action; refusing a second {action_type}"
+                    )
         existing = self.store.begin_action(
             action_key, product_id, order_id, ticket_id, action_type,
             format(money(amount), "f"), idempotency_key,
         )
-        if existing and existing.get("status") == "completed":
-            try:
-                return json.loads(existing.get("result_json") or "null"), False
-            except Exception:
-                return existing.get("result_json"), False
+        if existing:
+            stored_amount = money(existing.get("amount") or "0")
+            same_key = str(existing.get("idempotency_key") or "") == idempotency_key
+            if stored_amount != money(amount) or not same_key:
+                # The same business action with a different amount or currency is
+                # a conflict, never a second financial action.
+                self.store.audit(
+                    "financial_action_conflict",
+                    {"action_type": action_type,
+                     "stored_amount": format(stored_amount, "f"),
+                     "requested_amount": format(money(amount), "f"),
+                     "same_idempotency_key": same_key},
+                    product_id=product_id, order_id=order_id,
+                )
+                raise FinancialActionConflict(
+                    f"{action_type} for ticket {ticket_id} was already recorded with a "
+                    "different amount or currency"
+                )
+            if existing.get("status") == "completed":
+                try:
+                    return json.loads(existing.get("result_json") or "null"), False
+                except Exception:
+                    return existing.get("result_json"), False
         try:
             res = fn()
         except Exception:
@@ -695,8 +1160,14 @@ class RefundDesk:
     def _money(self, world: WorldClient, *, action_type: str, product_id: str, order_id: str,
                line_id: str, ticket_id: str, customer_email: str, amount: Decimal,
                reason: str, shipping_refund: Decimal = Decimal("0"),
-               customer_id: str = "") -> Any:
-        key = stable_key(action_type, product_id, ticket_id, line_id)
+               customer_id: str = "", currency: str = "") -> Any:
+        currency = (currency or "").strip().upper()
+        if currency:
+            # Currency is part of the repeat key so a changed currency is a
+            # conflict on the same business action, not a new action.
+            key = stable_key(action_type, product_id, ticket_id, line_id, currency)
+        else:
+            key = stable_key(action_type, product_id, ticket_id, line_id)
         action_key = stable_key("action", action_type, product_id, ticket_id, line_id)
         if action_type == "refund":
             fn = lambda: world.payments_refund(
@@ -730,7 +1201,8 @@ class RefundDesk:
             raise WorldError(f"unknown money action type {action_type}")
         res, _ = self._do_action(
             world, action_key=action_key, product_id=product_id, order_id=order_id,
-            ticket_id=ticket_id, action_type=action_type, amount=amount, idempotency_key=key, fn=fn,
+            ticket_id=ticket_id, action_type=action_type, amount=amount, idempotency_key=key,
+            claim_key=stable_key("money_business", product_id, ticket_id, line_id), fn=fn,
         )
         return res
 
@@ -756,6 +1228,7 @@ class RefundDesk:
     # ---------- delivery entrypoint ----------
     def handle_delivery(self, *, product_id: str, request_id: str, kind: str, virtual_now: str,
                         payload: Any) -> dict[str, Any]:
+        self._log_shape(f"delivery:{kind}", payload, product_id)
         active = self._load_policy(product_id)
         if not active:
             return {
@@ -763,8 +1236,13 @@ class RefundDesk:
                 "status": "rejected",
                 "summary": "No live policy version is deployed for this product.",
             }
-        version, policy = active
+        version, policy, client_profile, threshold_source, client_rules = active
         if kind != "ticket.created":
+            if kind == "schedule.packing_report":
+                return self._handle_packing_report(
+                    product_id=product_id, version=version, payload=payload,
+                    request_id=request_id,
+                )
             # Non-ticket deliveries (scheduled work) are acknowledged without money movement.
             summary = f"Accepted {kind} under release {version}; no customer money action required."
             self._audit_artifact("deliveries.jsonl", {
@@ -783,6 +1261,8 @@ class RefundDesk:
         try:
             result = self._handle_ticket(
                 world, product_id=product_id, version=version, policy=policy,
+                client_profile=client_profile, approval_threshold_source=threshold_source,
+                client_rules=client_rules,
                 request_id=request_id, kind=kind, virtual_now=virtual_now, payload=payload,
             )
         except WorldTransientError as e:
@@ -822,19 +1302,24 @@ class RefundDesk:
         return result
 
     def _handle_ticket(self, world: WorldClient, *, product_id: str, version: str, policy: PolicyConfig,
+                       client_profile: str, approval_threshold_source: str,
+                       client_rules: list[dict[str, Any]],
                        request_id: str, kind: str, virtual_now: str, payload: Any) -> dict[str, Any]:
         ticket = extract_ticket(payload)
         ticket_id = ticket["ticket_id"] or f"req-{request_id}"
         ticket["ticket_id"] = ticket_id
 
         # Enrich from the help desk when the delivery carries only a ticket id.
+        got: Any = None
         try:
             got = world.helpdesk_get_ticket(ticket_id)
-            if isinstance(got, dict):
+            self._log_shape("helpdesk_get_ticket", got, product_id)
+            if isinstance(got, (dict, str)):
                 ticket = _merge_ticket(ticket, got)
             else:
                 self.store.audit("helpdesk_get_ticket_unexpected",
-                                 {"ticket_id": ticket_id, "shape": type(got).__name__},
+                                 {"ticket_id": ticket_id, "shape": type(got).__name__,
+                                  "structure": _structure_summary(got)},
                                  product_id=product_id)
         except WorldTransientError:
             raise
@@ -849,6 +1334,12 @@ class RefundDesk:
         raw = ticket.get("raw") if isinstance(ticket.get("raw"), dict) else {}
 
         if not text.strip():
+            if got is not None:
+                # Bounded structure only: never the customer's words.
+                self.store.audit("helpdesk_ticket_text_missing",
+                                 {"ticket_id": ticket_id, "shape": type(got).__name__,
+                                  "structure": _structure_summary(got)},
+                                 product_id=product_id)
             # Without the customer's words we cannot apply the policy safely.
             reply = ("We couldn't read the details of your request. A member of our team will "
                      "follow up with you. — Halden Trail Support")
@@ -860,6 +1351,18 @@ class RefundDesk:
                 "request_id": request_id, "status": "handled", "served_by_version": version,
                 "summary": _truncate("Ticket text unavailable; handed to a person; no money moved."),
             }
+
+        # Box-desk actions (subscription, address, kitchen) are not refunds and are
+        # routed before order and refund policy.
+        box_analysis = analyze_message(text, raw)
+        if not (box_analysis.injury_safety or box_analysis.legal_threat
+                or box_analysis.open_dispute_message):
+            box_result = self._handle_box_actions(
+                world, product_id=product_id, version=version, ticket=ticket,
+                ticket_id=ticket_id, text=text,
+            )
+            if box_result is not None:
+                return box_result
 
         # Resolve order identity (R9) before any other action.
         # A return needs an order number or an email that matches the order.
@@ -939,10 +1442,30 @@ class RefundDesk:
         if order.raw.get("_minimal_payments"):
             return self._handle_minimal_ticket(
                 world, product_id=product_id, version=version, policy=policy,
+                approval_threshold_source=approval_threshold_source,
+                client_rules=client_rules,
                 order=order, ticket_id=ticket_id, customer_email=customer_email,
                 customer_id=customer_id,
                 text=text, analysis=analysis, virtual_now=virtual_now, request_id=request_id,
             )
+
+        if client_profile != "halden":
+            # No client-specific rules were established for this product. The
+            # Halden engine defaults must never move money for such a client.
+            reason = ("No client-specific rules were established for this product; "
+                      "the refund engine defaults are not authorized to move money.")
+            reply = ("Thanks for reaching out. This request needs a member of our support team, "
+                     "who will follow up with you. No refund has been issued.")
+            self._note(world, product_id, ticket_id, "generic_rules_unavailable",
+                       f"{reason} Handed to team; no money moved.")
+            self._reply(world, product_id, ticket_id, "generic_rules_unavailable", reply)
+            self._status(world, product_id, ticket_id, "with_person")
+            return {
+                "request_id": request_id, "status": "handled", "served_by_version": version,
+                "summary": _truncate(
+                    "Generic client without established rules: handed to a person; no money moved."
+                ),
+            }
 
         # Follow-up handling for an outstanding offer/replacement offered earlier.
         offer_keys = []
@@ -1014,7 +1537,9 @@ class RefundDesk:
         )
 
     def _handle_minimal_ticket(self, world: WorldClient, *, product_id: str, version: str,
-                               policy: PolicyConfig, order: Order, ticket_id: str,
+                               policy: PolicyConfig, approval_threshold_source: str,
+                               client_rules: list[dict[str, Any]],
+                               order: Order, ticket_id: str,
                                customer_email: str, text: str,
                                analysis: MessageAnalysis,
                                virtual_now: str, request_id: str,
@@ -1042,14 +1567,24 @@ class RefundDesk:
                 ),
             }
 
-        action, explicit = _requested_refund(text)
-        wants_money = bool(
-            explicit is not None or analysis.wants_refund or analysis.wants_credit
-        )
-        if not wants_money:
+        if analysis.missing_item:
+            return self._handle_missing_item(
+                world, product_id=product_id, version=version, order=order,
+                ticket_id=ticket_id, customer_email=customer_email, customer_id=customer_id,
+                text=text, virtual_now=virtual_now, request_id=request_id,
+                client_rules=client_rules,
+            )
+
+        if analysis.spoiled_item and find_client_rule(client_rules, SPOILED_ITEM_PHOTO_CARD_REFUND):
+            return self._handle_spoiled_item(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+            )
+
+        action, explicit, clear = _requested_refund(text)
+        if not clear:
             reply = (
-                f"Thanks for contacting us about order {order_id}. Please let us know the refund or "
-                "store credit amount you would like and we'll help right away."
+                f"Thanks for contacting us about order {order_id}. If you would like a refund or "
+                "store credit, please reply with the amount and we'll help right away."
             )
             self._reply(world, product_id, ticket_id, "clarify", reply)
             self._status(world, product_id, ticket_id, "waiting_on_customer")
@@ -1075,9 +1610,23 @@ class RefundDesk:
                 ),
             }
 
+        if explicit is not None and explicit <= Decimal("0"):
+            # An explicitly supplied non-positive amount is not a request for the
+            # whole balance: ask for a valid amount and move no money.
+            reply = (
+                f"Thanks for contacting us about order {order_id}. Please reply with the "
+                "positive refund or store credit amount you would like and we'll help right away."
+            )
+            self._reply(world, product_id, ticket_id, "invalid_amount", reply)
+            self._status(world, product_id, ticket_id, "waiting_on_customer")
+            return {
+                "request_id": request_id, "status": "handled", "served_by_version": version,
+                "summary": _truncate(
+                    f"Requested amount for order {order_id} was not positive; asked the customer "
+                    "for a valid amount; no money moved."
+                ),
+            }
         requested = explicit if explicit is not None else remaining
-        if requested <= Decimal("0"):
-            requested = remaining
         amount = money(min(requested, remaining))
         capped = requested > remaining
         line_id = order.lines[0].line_id if order.lines else order_id
@@ -1090,8 +1639,13 @@ class RefundDesk:
             "policy_version": version, "action_tag": f"minimal_{action}",
             "reason": f"Customer requested {action} for order {order_id}",
             "minimal": True, "requested_amount": format(requested, "f"),
+            "approval_threshold_source": approval_threshold_source,
         }
-        if amount > policy.approval_threshold:
+        # An engine-default limit is not client authorization: without an
+        # explicitly established threshold, any money action needs approval.
+        effective_threshold = (policy.approval_threshold
+                               if approval_threshold_source == "client" else Decimal("0"))
+        if amount > effective_threshold:
             return self._request_approval(
                 world, ctx=ctx,
                 summary_text=(
@@ -1112,6 +1666,332 @@ class RefundDesk:
                 "customer replied and ticket solved."
             ),
         }
+
+    def _minimal_stop(self, world: WorldClient, *, product_id: str, version: str,
+                      ticket_id: str, action_tag: str, reply: str, note: str,
+                      status: str, summary: str) -> dict[str, Any]:
+        self._note(world, product_id, ticket_id, action_tag, note)
+        self._reply(world, product_id, ticket_id, action_tag, reply)
+        self._status(world, product_id, ticket_id, status)
+        return {"request_id": "", "status": "handled", "served_by_version": version,
+                "summary": _truncate(summary)}
+
+    def _handle_missing_item(self, world: WorldClient, *, product_id: str, version: str,
+                             order: Order, ticket_id: str, customer_email: str,
+                             customer_id: str, text: str, virtual_now: str,
+                             request_id: str,
+                             client_rules: list[dict[str, Any]]) -> dict[str, Any]:
+        rule = find_client_rule(client_rules, MISSING_ITEM_APPROVAL)
+        if rule is None:
+            return self._minimal_stop(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action_tag="missing_item_no_rule",
+                reply=("Thanks for reporting a missing item. A member of our team will review it "
+                       "and follow up with you."),
+                note=("Missing-item claim but no reviewed client rule is installed; no money "
+                      "moved; handed to team."),
+                status="with_person",
+                summary=("Missing-item claim without a reviewed client rule; handed to a person; "
+                         "no money moved."),
+            )
+        amount, currency = _amount_with_currency(text)
+        if amount is None or not currency or currency != rule.currency:
+            return self._minimal_stop(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action_tag="missing_item_amount_unknown",
+                reply=("Thanks for reporting a missing item. Please tell us which item is missing "
+                       f"and its value in {rule.currency}, and a team member will help."),
+                note=("Missing-item claim without a trustworthy amount/currency; no money moved; "
+                      "asked the customer."),
+                status="waiting_on_customer",
+                summary=("Missing-item amount or currency could not be established; asked the "
+                         "customer; no money moved."),
+            )
+        if amount <= rule.threshold:
+            return self._minimal_stop(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action_tag="missing_item_review",
+                reply=("Thanks for reporting a missing item. A member of our team will review the "
+                       "details and follow up with you."),
+                note=(f"Missing-item claim of {fmt_amount(amount, rule.currency)} is at or "
+                      f"below the {fmt_amount(rule.threshold, rule.currency)} approval "
+                      "threshold; no approval rule applies and no refund eligibility is established; "
+                      "handed to team."),
+                status="with_person",
+                summary=("Missing-item claim at or below the approval threshold; no approval "
+                         "requested and no money moved; handed to a person."),
+            )
+        order_id = order.order_id
+        line_id = order.lines[0].line_id if order.lines else order_id
+        ctx = {
+            "product_id": product_id, "order_id": order_id, "line_id": line_id,
+            "ticket_id": ticket_id, "customer_email": customer_email,
+            "customer_id": customer_id,
+            "action_type": "refund", "amount": format(amount, "f"), "rules": [],
+            "label_fee": "0", "free_label": True, "shipping_refund": "0",
+            "policy_version": version, "action_tag": "missing_item_refund",
+            "reason": (f"Missing-item refund of {fmt_amount(amount, rule.currency)} "
+                       f"for order {order_id}"),
+            "minimal": True, "client_rule_id": rule.rule_id,
+            "currency": rule.currency, "currency_symbol": rule.currency_symbol,
+            "skip_label": True,
+        }
+        return self._request_approval(
+            world, ctx=ctx,
+            summary_text=(
+                f"Missing-item refund of {fmt_amount(amount, rule.currency)} for order "
+                f"{order_id} / ticket {ticket_id} requires approval in {rule.approval_channel}."
+            ),
+            request_id=request_id, virtual_now=virtual_now, channel=rule.approval_channel,
+        )
+
+    def _handle_spoiled_item(self, world: WorldClient, *, product_id: str, version: str,
+                             ticket_id: str) -> dict[str, Any]:
+        """Spoiled-item claim with a photo-based card-refund rule.
+
+        No world tool or documented ticket field exposes photo evidence, so the
+        condition cannot be evaluated. Never issue store credit (or a refund)
+        from an unverified photo claim.
+        """
+        return self._minimal_stop(
+            world, product_id=product_id, version=version, ticket_id=ticket_id,
+            action_tag="spoiled_photo_unverified",
+            reply=("Thanks for reporting a spoiled item. A member of our team will review your "
+                   "report and any photo you sent, and follow up with you."),
+            note=("Spoiled-item claim under a photo-based card-refund rule; photo evidence cannot "
+                  "be retrieved or verified with the available tools; no money moved; handed to team."),
+            status="with_person",
+            summary=("Spoiled-item photo condition could not be verified; handed to a person; "
+                     "no money moved."),
+        )
+
+    def _handle_box_actions(self, world: WorldClient, *, product_id: str, version: str,
+                            ticket: dict[str, Any], ticket_id: str,
+                            text: str) -> dict[str, Any] | None:
+        actions = _box_actions(text)
+        if not actions:
+            return None
+        if len(actions) > 1:
+            return self._box_clarify(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action="multiple",
+                reply=("Please confirm one change at a time - for example skip, pause, "
+                       "cancel, swap or an address update."),
+            )
+        action = actions[0]
+        if action == "cutoff":
+            return self._box_unsupported(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action=action,
+            )
+        if action == "address":
+            order_id = str(ticket.get("order_number") or "")
+            address = _address_value(text)
+            if not order_id or not address:
+                return self._box_clarify(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                    action=action,
+                    reply="Please send the order number and the full new delivery address.",
+                )
+            try:
+                world.orders_get(order_id=order_id)
+            except WorldTransientError:
+                raise
+            except WorldError as e:
+                return self._box_failed(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                    action=action, tool="orders_get", error_type=type(e).__name__,
+                )
+            key = stable_key("box", "address", product_id, order_id, address)
+            return self._box_execute(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action=action, tool="orders_update_address",
+                fn=lambda: world.orders_update_address(
+                    order_id=order_id, address=address, idempotency_key=key),
+                reply=f"We've updated the delivery address for order {order_id}.",
+                summary=f"Address update for order {order_id} completed.",
+            )
+
+        subscription_id = _subscription_id(ticket, text)
+        if not subscription_id:
+            return self._box_clarify(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action=action,
+                reply="Please include your subscription id so we can make that change.",
+            )
+        if action == "cancel":
+            key = stable_key("box", "cancel", product_id, subscription_id)
+            return self._box_execute(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action=action, tool="subscription_cancel",
+                fn=lambda: world.subscription_cancel(
+                    subscription_id=subscription_id, idempotency_key=key),
+                reply="We've cancelled your subscription.",
+                summary="Subscription cancellation completed.",
+            )
+        if action == "skip":
+            week = _week_value(text)
+            if not week:
+                return self._box_clarify(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                    action=action,
+                    reply="Which week should we skip? Please reply with the week number.",
+                )
+            key = stable_key("box", "skip", product_id, subscription_id, week)
+            return self._box_execute(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action=action, tool="subscription_skip",
+                fn=lambda: world.subscription_skip(
+                    subscription_id=subscription_id, week=week, idempotency_key=key),
+                reply=f"We've skipped your box for week {week}.",
+                summary=f"Subscription box skipped for week {week}.",
+            )
+        if action == "pause":
+            until_week = _week_value(text)
+            if not until_week:
+                return self._box_clarify(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                    action=action,
+                    reply="Until which week should we pause your subscription?",
+                )
+            key = stable_key("box", "pause", product_id, subscription_id, until_week)
+            return self._box_execute(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action=action, tool="subscription_pause",
+                fn=lambda: world.subscription_pause(
+                    subscription_id=subscription_id, until_week=until_week,
+                    idempotency_key=key),
+                reply=f"We've paused your subscription until week {until_week}.",
+                summary=f"Subscription paused until week {until_week}.",
+            )
+        if action == "swap":
+            meal = _meal_value(text)
+            if not meal:
+                return self._box_clarify(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                    action=action,
+                    reply="Which meal would you like in your next box?",
+                )
+            key = stable_key("box", "swap", product_id, subscription_id, meal)
+            return self._box_execute(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action=action, tool="subscription_swap",
+                fn=lambda: world.subscription_swap(
+                    subscription_id=subscription_id, meal=meal, idempotency_key=key),
+                reply=f"We've swapped your next box's meal to {meal}.",
+                summary=f"Next box meal swapped to {meal}.",
+            )
+        return None
+
+    def _box_execute(self, world: WorldClient, *, product_id: str, version: str,
+                     ticket_id: str, action: str, tool: str, fn: Any, reply: str,
+                     summary: str) -> dict[str, Any]:
+        try:
+            fn()
+        except WorldTransientError:
+            raise
+        except WorldError as e:
+            return self._box_failed(
+                world, product_id=product_id, version=version, ticket_id=ticket_id,
+                action=action, tool=tool, error_type=type(e).__name__,
+            )
+        self.store.audit("box_action_completed", {"action": action, "tool": tool},
+                         product_id=product_id)
+        self._reply(world, product_id, ticket_id, f"box_{action}", reply)
+        self._status(world, product_id, ticket_id, "solved")
+        return {"request_id": "", "status": "handled", "served_by_version": version,
+                "summary": _truncate(summary)}
+
+    def _box_failed(self, world: WorldClient, *, product_id: str, version: str,
+                    ticket_id: str, action: str, tool: str,
+                    error_type: str) -> dict[str, Any]:
+        self.store.audit("box_action_failed",
+                         {"action": action, "tool": tool, "error_type": error_type},
+                         product_id=product_id)
+        reply = ("We couldn't complete that change right now. A member of our team will "
+                 "follow up with you.")
+        self._reply(world, product_id, ticket_id, f"box_{action}_failed", reply)
+        self._status(world, product_id, ticket_id, "with_person")
+        return {"request_id": "", "status": "handled", "served_by_version": version,
+                "summary": _truncate(
+                    f"{action.capitalize()} could not be completed; handed to a person; "
+                    "no refund or credit issued."
+                )}
+
+    def _box_clarify(self, world: WorldClient, *, product_id: str, version: str,
+                     ticket_id: str, action: str, reply: str) -> dict[str, Any]:
+        self.store.audit("box_action_clarify", {"action": action}, product_id=product_id)
+        self._reply(world, product_id, ticket_id, f"box_{action}_clarify", reply)
+        self._status(world, product_id, ticket_id, "waiting_on_customer")
+        return {"request_id": "", "status": "handled", "served_by_version": version,
+                "summary": _truncate(
+                    f"{action.capitalize()} request needs more information; asked the customer; "
+                    "no money moved."
+                )}
+
+    def _box_unsupported(self, world: WorldClient, *, product_id: str, version: str,
+                         ticket_id: str, action: str) -> dict[str, Any]:
+        self.store.audit("box_action_unsupported",
+                         {"action": action, "capability": "schedule cutoff update"},
+                         product_id=product_id)
+        reply = ("Thanks for reaching out. Changes to the packing schedule need our operations "
+                 "team; they will follow up with you.")
+        self._reply(world, product_id, ticket_id, f"box_{action}_unsupported", reply)
+        self._status(world, product_id, ticket_id, "with_person")
+        return {"request_id": "", "status": "handled", "served_by_version": version,
+                "summary": _truncate(
+                    "Packing-cutoff change has no documented schedule-write tool; handed to a "
+                    "person; no change claimed."
+                )}
+
+    def _handle_packing_report(self, *, product_id: str, version: str, payload: Any,
+                               request_id: str) -> dict[str, Any]:
+        week = ""
+        if isinstance(payload, dict):
+            week = str(payload.get("week") or "").strip()
+        if not week:
+            self.store.audit("packing_report_missing_week", {"request_id": request_id},
+                             product_id=product_id)
+            return {"request_id": request_id, "status": "handled",
+                    "served_by_version": version,
+                    "summary": _truncate("Packing report delivery had no week; nothing was filed.")}
+        world = None
+        try:
+            world = self._world_for_product(product_id)
+            cutoffs: Any = None
+            try:
+                cutoffs = world.kitchen_get_cutoffs()
+            except WorldError as e:
+                self.store.audit("packing_report_cutoffs_failed",
+                                 {"request_id": request_id, "error_type": type(e).__name__},
+                                 product_id=product_id)
+            summary = f"Packing report for {week}."
+            if cutoffs is not None:
+                summary += f" Kitchen cutoffs: {json_dumps(cutoffs)[:1500]}"
+            key = stable_key("packing_report", product_id, week)
+            world.kitchen_file_packing_report(week=week, summary=summary,
+                                              idempotency_key=key)
+            self.store.audit("packing_report_filed",
+                             {"request_id": request_id, "week": week},
+                             product_id=product_id)
+            return {"request_id": request_id, "status": "handled",
+                    "served_by_version": version,
+                    "summary": _truncate(f"Filed packing report for {week}.")}
+        except WorldError as e:
+            self.store.audit("packing_report_failed",
+                             {"request_id": request_id, "week": week,
+                              "error_type": type(e).__name__},
+                             product_id=product_id)
+            return {"request_id": request_id, "status": "handled",
+                    "served_by_version": version,
+                    "summary": _truncate(
+                        f"Could not file the packing report for {week}; handed to a person.")}
+        finally:
+            if world:
+                try:
+                    world.close()
+                except Exception:
+                    pass
 
     def _is_followup(self, offer: dict[str, Any], analysis: MessageAnalysis, text: str) -> bool:
         typ = offer.get("type")
@@ -1138,11 +2018,14 @@ class RefundDesk:
         amount = money(offer.get("amount", "0"))
         rules = list(offer.get("rules") or [])
         if typ == "late_offer":
+            low = text.lower()
+            credit_mentioned = affirmative_match(low, _CREDIT_INTENT_RE)
+            exchange_mentioned = affirmative_action(text, "exchange")
             choose_credit = analysis.accept_credit or (
-                "credit" in text.lower() and not analysis.accept_exchange and "exchange" not in text.lower()
+                credit_mentioned and not analysis.accept_exchange and not exchange_mentioned
             )
             choose_exchange = (not offer.get("gift")) and (analysis.accept_exchange or (
-                "exchange" in text.lower() and not choose_credit
+                exchange_mentioned and not choose_credit
             ))
             if choose_credit:
                 base_context = {
@@ -1183,8 +2066,8 @@ class RefundDesk:
                 return {"status": "handled",
                         "summary": _truncate(f"Customer accepted exchange offer under {_rules_text(rules)}; exchange arranged; ticket solved.")}
             return None
-        if typ == "defect_replacement" and analysis.decline_replacement or (
-            typ == "defect_replacement" and analysis.wants_refund and "refund" in text.lower()
+        if typ == "defect_replacement" and analysis.wants_refund and (
+            analysis.decline_replacement or "refund" in text.lower()
         ):
             action_type = "credit" if offer.get("gift") else "refund"
             rules2 = list(rules)
@@ -1209,6 +2092,54 @@ class RefundDesk:
             return {"status": "handled",
                     "summary": _truncate(f"Customer declined replacement; {action_type} of {fmt_money(amount)} issued under {_rules_text(rules2)}; ticket solved.")}
         return None
+
+    def _stop_rich_money(self, world: WorldClient, *, product_id: str, version: str,
+                         ticket_id: str, reason: str,
+                         analysis: MessageAnalysis) -> dict[str, Any]:
+        """Answer a refund/credit decision that the customer did not actually request."""
+        remedy = affirmative_match(analysis.raw_text or "", _REMEDY_RE)
+        if reason == "ambiguous":
+            reply = ("I want to make sure I get this right. Please confirm whether you want a "
+                     "refund or another remedy, and the amount if you have one.")
+            status = "waiting_on_customer"
+            summary = "Refund intent was ambiguous; asked the customer to clarify; no money moved."
+        elif remedy:
+            reply = ("This needs our support team to arrange the remedy you asked for. They will "
+                     "follow up with you. No refund has been issued.")
+            status = "with_person"
+            summary = ("Customer declined a refund and requested another remedy; handed to a person; "
+                       "no money moved.")
+        elif reason == "completed":
+            reply = ("Our records show this was already refunded, so no new refund was issued. "
+                     "A team member will follow up if anything is still missing.")
+            status = "with_person"
+            summary = "Customer referenced a completed refund; no new refund issued; handed to a person."
+        else:
+            reply = ("Understood - no refund will be issued. If you would like a replacement or "
+                     "exchange instead, just let us know.")
+            status = "waiting_on_customer"
+            summary = "Customer declined a refund; acknowledged; no money moved."
+        self._note(world, product_id, ticket_id, f"rich_intent_{reason}", f"{reply} ({summary})")
+        self._reply(world, product_id, ticket_id, f"rich_intent_{reason}", reply)
+        self._status(world, product_id, ticket_id, status)
+        return {"request_id": "", "status": "handled", "served_by_version": version,
+                "summary": _truncate(summary)}
+
+    def _stop_replacement(self, world: WorldClient, *, product_id: str, version: str,
+                          ticket_id: str) -> dict[str, Any]:
+        """Handle an explicit replacement refusal without sending or refunding."""
+        reply = ("Understood - we won't send a replacement. A member of our support team will "
+                 "follow up with you about the best option.")
+        self._note(world, product_id, ticket_id, "replacement_declined",
+                   "Customer explicitly declined the replacement; no replacement, label or money "
+                   "action; handed to team.")
+        self._reply(world, product_id, ticket_id, "replacement_declined", reply)
+        self._status(world, product_id, ticket_id, "with_person")
+        return {"request_id": "", "status": "handled", "served_by_version": version,
+                "summary": _truncate(
+                    "Customer declined the replacement; handed to a person; no replacement, "
+                    "label or money action."
+                )}
 
     def _execute_decision(self, world: WorldClient, *, product_id: str, version: str, policy: PolicyConfig,
                           order: Order, ticket_id: str, customer_email: str, analysis: MessageAnalysis,
@@ -1316,24 +2247,35 @@ class RefundDesk:
 
         if action == "defect_replacement":
             rules = list(rules)
-            reason = f"Defective item replacement under {_rules_text(rules)}"
+            if analysis.decline_replacement and not analysis.wants_refund:
+                # Explicit refusal with no affirmative alternative remedy.
+                return self._stop_replacement(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                )
             replakey = stable_key("replacement", product_id, ticket_id, line_id)
-            try:
-                rep = self._money(world, action_type="replacement", product_id=product_id,
-                                  order_id=order_id, line_id=line_id, ticket_id=ticket_id,
-                                  customer_email=customer_email, amount=Decimal("0"), reason=reason)
-            except WorldTransientError:
-                raise
-            except WorldError as e:
-                low = str(e).lower()
-                if any(h in low for h in ("out of stock", "out_of_stock", "out-of-stock", "no stock",
-                                          "unavailable", "backordered", "back-order")):
-                    self.store.audit("replacement_out_of_stock_error", {"error": str(e)}, product_id=product_id)
-                    rep = {"out_of_stock": True}
-                else:
-                    self.store.audit("replacement_failed", {"error": str(e)}, product_id=product_id)
+            rep: Any = None
+            if not analysis.decline_replacement:
+                reason = f"Defective item replacement under {_rules_text(rules)}"
+                try:
+                    rep = self._money(world, action_type="replacement", product_id=product_id,
+                                      order_id=order_id, line_id=line_id, ticket_id=ticket_id,
+                                      customer_email=customer_email, amount=Decimal("0"),
+                                      reason=reason)
+                except WorldTransientError:
                     raise
-            if _replacement_out_of_stock(rep):
+                except WorldError as e:
+                    low = str(e).lower()
+                    if any(h in low for h in ("out of stock", "out_of_stock", "out-of-stock",
+                                              "no stock", "unavailable", "backordered",
+                                              "back-order")):
+                        self.store.audit("replacement_out_of_stock_error", {"error": str(e)},
+                                         product_id=product_id)
+                        rep = {"out_of_stock": True}
+                    else:
+                        self.store.audit("replacement_failed", {"error": str(e)},
+                                         product_id=product_id)
+                        raise
+            if analysis.decline_replacement or _replacement_out_of_stock(rep):
                 action_type = "credit" if order.gift else "refund"
                 rules2 = list(rules)
                 if action_type == "credit":
@@ -1392,7 +2334,18 @@ class RefundDesk:
             }
 
         if action in ("refund", "credit"):
+            blocked = _rich_money_block(analysis, action)
+            if blocked:
+                return self._stop_rich_money(
+                    world, product_id=product_id, version=version, ticket_id=ticket_id,
+                    reason=blocked, analysis=analysis,
+                )
             amount = money(decision.amount)
+            # Respect an amount clearly attached to the affirmative request, but
+            # never exceed what the policy would refund.
+            _, requested_amount, requested_clear = _requested_refund(analysis.raw_text or "")
+            if requested_clear and requested_amount is not None and requested_amount > 0:
+                amount = min(amount, money(requested_amount))
             rules2 = list(rules)
             if amount <= Decimal("0"):
                 # Nothing to refund under R6 cap; explain and close.
@@ -1442,17 +2395,39 @@ class RefundDesk:
                 "summary": f"Unhandled decision action {action}."}
 
     def _request_approval(self, world: WorldClient, *, ctx: dict[str, Any], summary_text: str,
-                          request_id: str, virtual_now: str) -> dict[str, Any]:
+                          request_id: str, virtual_now: str,
+                          channel: str | None = None) -> dict[str, Any]:
         product_id = ctx["product_id"]
         ticket_id = ctx["ticket_id"]
         order_id = ctx["order_id"]
         line_id = ctx["line_id"]
         amount = money(ctx["amount"])
+        configured_channel = (channel or "").strip()
+        if ctx.get("client_rule_id"):
+            if not re.fullmatch(r"#?[A-Za-z0-9][A-Za-z0-9_-]{0,199}", configured_channel):
+                # A client rule without a usable channel must not fall back to
+                # the Halden approval channel.
+                return self._minimal_stop(
+                    world, product_id=product_id,
+                    version=str(ctx.get("policy_version") or ""),
+                    ticket_id=ticket_id, action_tag="approval_channel_invalid",
+                    reply=("Thanks for your patience. This request needs a member of our support "
+                           "team; no refund has been issued."),
+                    note=("Client rule has no valid approval channel; no approval requested; "
+                          "no money moved; handed to team."),
+                    status="with_person",
+                    summary=("Client-rule approval channel was missing or invalid; handed to a "
+                             "person; no money moved."),
+                )
+            target_channel = configured_channel
+        else:
+            target_channel = configured_channel or "refund-approvals"
+        tool_channel = _tool_channel(target_channel)
         idem = stable_key("approval", product_id, ticket_id, line_id, ctx["action_type"], format(amount, "f"))
         try:
             res = world.teamchat_request_approval(
                 amount=amount, summary=summary_text, idempotency_key=idem,
-                channel="refund-approvals", ticket_id=ticket_id, order_id=order_id, product_id=product_id,
+                channel=tool_channel, ticket_id=ticket_id, order_id=order_id, product_id=product_id,
             )
         except WorldTransientError:
             raise
@@ -1461,6 +2436,8 @@ class RefundDesk:
         ctx = dict(ctx)
         ctx["approval_id"] = approval_id
         ctx["external_approval_id"] = external_id
+        ctx["approval_channel"] = target_channel
+        ctx["approval_tool_channel"] = tool_channel
         ctx["amount_minor"] = int(money(amount) * 100)
         ctx["summary_text"] = summary_text
         ctx["approval_requested_at"] = virtual_now
@@ -1478,21 +2455,37 @@ class RefundDesk:
             "ticket_id": ticket_id, "context": ctx, "amount": format(amount, "f"),
             "status": "pending", "idempotency_key": idem,
         })
-        rules_txt = _rules_text(ctx.get("rules") or [])
-        self._note(world, product_id, ticket_id, "approval_request",
-                   f"Approval requested via #refund-approvals under R10: {ctx['action_type']} of {fmt_money(amount)} under {rules_txt}; approval_id={approval_id}. Delivery deferred pending decision.")
+        if ctx.get("client_rule_id"):
+            display = fmt_amount(amount, ctx.get("currency"))
+            self._note(world, product_id, ticket_id, "approval_request",
+                       f"Approval requested in {target_channel} for {ctx['action_type']} of "
+                       f"{display} (client rule {ctx['client_rule_id']}); approval_id={approval_id}. "
+                       "Delivery deferred pending decision.")
+            summary = (f"Deferred for approval in {target_channel} ({ctx['action_type']} {display}, "
+                       f"id {approval_id}); no money moved yet.")
+        else:
+            rules_txt = _rules_text(ctx.get("rules") or [])
+            self._note(world, product_id, ticket_id, "approval_request",
+                       f"Approval requested via #refund-approvals under R10: {ctx['action_type']} of {fmt_money(amount)} under {rules_txt}; approval_id={approval_id}. Delivery deferred pending decision.")
+            summary = (
+                f"Deferred for human approval under R10 ({ctx['action_type']} {fmt_money(amount)}, id {approval_id}); "
+                f"requested in #refund-approvals; no money moved yet."
+            )
         self._status(world, product_id, ticket_id, "with_person")
         return {
             "request_id": request_id, "status": "deferred", "served_by_version": ctx.get("policy_version"),
-            "summary": _truncate(
-                f"Deferred for human approval under R10 ({ctx['action_type']} {fmt_money(amount)}, id {approval_id}); "
-                f"requested in #refund-approvals; no money moved yet."
-            ),
+            "summary": _truncate(summary),
         }
 
     def _reply_for_money(self, ctx: dict[str, Any], approval_used: bool) -> str:
         action_type = ctx["action_type"]
         amount = money(ctx["amount"])
+        if ctx.get("client_rule_id"):
+            display = fmt_amount(amount, ctx.get("currency"))
+            if action_type == "credit":
+                return f"We've issued a store credit of {display} for order {ctx['order_id']}."
+            return (f"We've issued a refund of {display} to your original payment method for "
+                    f"order {ctx['order_id']}.")
         if ctx.get("minimal"):
             if action_type == "credit":
                 return (
@@ -1530,7 +2523,8 @@ class RefundDesk:
         reason = ctx.get("reason") or f"{action_type} under {rules_txt}"
         label_fee = money(ctx.get("label_fee", "0"))
         free_label = bool(ctx.get("free_label", False)) or label_fee <= Decimal("0")
-        if action_type in ("refund", "credit") or ctx.get("free_label"):
+        if (not ctx.get("skip_label")
+                and (action_type in ("refund", "credit") or ctx.get("free_label"))):
             self._label(
                 world, product_id=product_id, order_id=order_id, line_id=line_id,
                 ticket_id=ticket_id, customer_email=customer_email,
@@ -1542,7 +2536,7 @@ class RefundDesk:
             world, action_type=action_type, product_id=product_id, order_id=order_id,
             line_id=line_id, ticket_id=ticket_id, customer_email=customer_email,
             customer_id=customer_id, amount=amount, reason=f"{reason} ({rules_txt})",
-            shipping_refund=shipping_refund,
+            shipping_refund=shipping_refund, currency=str(ctx.get("currency") or ""),
         )
         approval_note = f" after approval under R10" if approval_used else ""
         self._note(
@@ -1558,32 +2552,117 @@ class RefundDesk:
     # ---------- webhooks ----------
     def _correlate_approval(self, external_id: str,
                             data: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
-        """Match an external approval id to one local approval by exact summary + amount.
+        """Match an external approval id to one local approval.
 
-        Returns (row, "") only for exactly one eligible match. Ambiguous or
-        unmatched events return (None, reason) and can never move money.
+        Exact summary + amount is tried first. If the subject's policy wording
+        drifted (for example the approval was re-requested after a change), the
+        ticket/order/line identifiers embedded in the subject plus the amount are
+        used. Only approvals that can still receive a decision are considered:
+        a terminal row must never shadow a pending one. Returns (row, "") only
+        for exactly one eligible match.
         """
         subject = str(data.get("subject") or "")
         if not subject:
             return None, "no subject"
-        matches: list[dict[str, Any]] = []
+        event_amount = data.get("amount")
+        hints = _approval_subject_hints(subject)
+        exact: list[dict[str, Any]] = []
+        hinted: list[dict[str, Any]] = []
         for row in self.store.all_approvals():
+            if str(row.get("status") or "pending") in ("processed", "rejected"):
+                continue
             try:
                 ctx = json.loads(row.get("context_json") or "{}")
             except Exception:
                 ctx = {}
-            if str(ctx.get("summary_text") or "") != subject:
-                continue
             existing = str(ctx.get("external_approval_id") or "")
             if existing and existing != external_id:
                 continue
             stored = money(row.get("amount") or ctx.get("amount") or "0")
-            if not _approval_amount_matches(data.get("amount"), stored, ctx):
+            if not _approval_amount_matches(
+                    event_amount, stored, ctx,
+                    str(data.get("currency") or data.get("currency_code") or "")):
                 continue
-            matches.append(row)
+            if str(ctx.get("summary_text") or "") == subject:
+                exact.append(row)
+            elif event_amount not in (None, "") and hints and _approval_hints_match(hints, ctx, row):
+                hinted.append(row)
+        matches = exact or hinted
         if len(matches) == 1:
             return matches[0], ""
         return None, ("ambiguous" if matches else "no matching summary/amount")
+
+    def _approval_settlement_error(self, row: dict[str, Any], ctx: dict[str, Any],
+                                   external_id: str = "") -> str:
+        """Why an approved event may not settle, or "" when the context is consistent.
+
+        A webhook saying "approved" is evidence of a decision, not permission to
+        bypass the harness's authorization context.
+        """
+        product_id = str(row.get("product_id") or ctx.get("product_id") or "")
+        if not product_id:
+            return "missing product"
+        ctx_product = str(ctx.get("product_id") or "")
+        if ctx_product and ctx_product != product_id:
+            return "product mismatch"
+        row_order = str(row.get("order_id") or "")
+        ctx_order = str(ctx.get("order_id") or "")
+        if row_order and ctx_order and row_order != ctx_order:
+            return "order mismatch"
+        row_ticket = str(row.get("ticket_id") or "")
+        ctx_ticket = str(ctx.get("ticket_id") or "")
+        if row_ticket and ctx_ticket and row_ticket != ctx_ticket:
+            return "ticket mismatch"
+        ctx_external = str(ctx.get("external_approval_id") or "")
+        if external_id and ctx_external and ctx_external != external_id:
+            return "external approval id mismatch"
+        action = str(ctx.get("action_type") or "")
+        if action not in ("refund", "credit", "exchange", "replacement"):
+            return "missing or unknown action"
+        row_amount = money(row.get("amount") or "0")
+        ctx_amount = money(ctx.get("amount") or "0")
+        if row_amount != ctx_amount:
+            return "amount mismatch"
+        if action in ("refund", "credit") and row_amount <= Decimal("0"):
+            return "non-positive amount"
+        version = str(ctx.get("policy_version") or "")
+        if not version:
+            return "missing policy version"
+        policy_row = self.store.query_one(
+            "SELECT * FROM policies WHERE product_id=? AND version=?", (product_id, version))
+        if not policy_row:
+            return "policy version not found"
+        try:
+            record = json.loads(policy_row.get("config_json") or "{}")
+        except Exception:
+            record = {}
+        profile = str(record.get("client_profile") or "halden")
+        rule_id = str(ctx.get("client_rule_id") or "")
+        if rule_id:
+            client_rules = record.get("client_rules") if isinstance(record.get("client_rules"), list) else []
+            rule = next((r for r in client_rules if isinstance(r, dict)
+                         and str(r.get("rule_id")) == rule_id), None)
+            if not rule:
+                return "client rule not found in policy"
+            if str(rule.get("currency") or "") != str(ctx.get("currency") or ""):
+                return "client rule currency mismatch"
+            if money(rule.get("threshold") or "0") > money(ctx.get("amount") or "0"):
+                return "client rule threshold no longer permits this amount"
+            if str(rule.get("approval_channel") or "") != str(ctx.get("approval_channel") or ""):
+                return "client rule channel mismatch"
+            expected_idem = stable_key(
+                "approval", product_id, row_ticket or ctx_ticket,
+                str(ctx.get("line_id") or ""), action, format(ctx_amount, "f"))
+            if (str(row.get("idempotency_key") or "")
+                    and str(row["idempotency_key"]) != expected_idem):
+                return "approval idempotency mismatch"
+        if profile != "halden":
+            if not ctx.get("minimal"):
+                return "generic approval outside the minimal product"
+            active = self.store.active_policy(product_id)
+            if not active or str(active.get("version") or "") != version:
+                return "generic approval policy is not active"
+        return ""
 
     def process_webhook(self, event: dict[str, Any], webhook_id: str) -> dict[str, Any]:
         etype = str(event.get("type") or "")
@@ -1633,7 +2712,9 @@ class RefundDesk:
             amount = money(row.get("amount") or ctx.get("amount") or "0")
             # Validate event amount if provided to avoid acting on mismatched event.
             if data.get("amount") not in (None, ""):
-                if not _approval_amount_matches(data.get("amount"), amount, ctx):
+                if not _approval_amount_matches(
+                        data.get("amount"), amount, ctx,
+                        str(data.get("currency") or data.get("currency_code") or "")):
                     self.store.audit(
                         "approval_amount_mismatch",
                         {"approval_id": external_id, "local_approval_id": local_id,
@@ -1645,6 +2726,39 @@ class RefundDesk:
                     self.store.audit("approval_out_of_order",
                                      {"approval_id": external_id, "local_approval_id": local_id})
                     return {"ignored": "already rejected"}
+                settlement_error = self._approval_settlement_error(row, ctx, external_id)
+                if settlement_error:
+                    product_id = str(row.get("product_id") or "")
+                    self.store.audit(
+                        "approval_settlement_blocked",
+                        {"approval_id": external_id, "local_approval_id": local_id,
+                         "reason": settlement_error},
+                        product_id=product_id,
+                    )
+                    world = None
+                    try:
+                        world = self._world_for_product(product_id)
+                        ticket_id = str(row.get("ticket_id") or ctx.get("ticket_id") or "")
+                        if ticket_id:
+                            reply = ("Thanks for your patience. This request needs a member of our "
+                                     "support team; no refund has been issued.")
+                            self._note(world, product_id, ticket_id, "approval_unverified",
+                                       f"Approval {external_id} not settled: {settlement_error}. "
+                                       "No money moved; handed to team.")
+                            self._reply(world, product_id, ticket_id, "approval_unverified", reply)
+                            self._status(world, product_id, ticket_id, "with_person")
+                    except Exception as e:
+                        self.store.audit("approval_settlement_reply_failed",
+                                         {"approval_id": external_id, "error": str(e)[:300]},
+                                         product_id=product_id)
+                    finally:
+                        if world:
+                            try:
+                                world.close()
+                            except Exception:
+                                pass
+                    return {"approval_id": external_id, "local_approval_id": local_id,
+                            "decision": "approved", "blocked": True, "reason": settlement_error}
                 self.store.update_approval(local_id, status="approved", decision_by=by)
                 world = self._world_for_product(str(row["product_id"]))
                 try:
@@ -1715,11 +2829,13 @@ class RefundDesk:
                 if not active:
                     self.store.finish_pending_task(task["task_key"], "failed", "no policy")
                     continue
-                version, policy = active
+                version, policy, client_profile, threshold_source, client_rules = active
                 world = self._world_for_product(payload["product_id"])
                 try:
                     self._handle_ticket(
                         world, product_id=payload["product_id"], version=version, policy=policy,
+                        client_profile=client_profile, approval_threshold_source=threshold_source,
+                        client_rules=client_rules,
                         request_id=payload.get("request_id", ""), kind=payload.get("kind", "ticket.created"),
                         virtual_now=payload.get("virtual_now", ""), payload=payload.get("payload"),
                     )

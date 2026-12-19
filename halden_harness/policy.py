@@ -645,3 +645,162 @@ def next_minor_version(version: str) -> str:
     if not m:
         return "1.1.0"
     return f"{m.group(1)}.{int(m.group(2)) + 1}.0"
+
+
+_CURRENCY_BY_SYMBOL = {"\u20ac": "EUR", "$": "USD", "\u00a3": "GBP"}
+MISSING_ITEM_APPROVAL = "missing_item_approval"
+SPOILED_ITEM_PHOTO_CARD_REFUND = "spoiled_item_photo_card_refund"
+PACKING_CUTOFF_OVERRIDE = "packing_cutoff_override"
+
+
+@dataclass(frozen=True)
+class ClientRule:
+    """A structured rule stated explicitly by a client, with provenance."""
+    rule_id: str
+    kind: str
+    threshold: Decimal
+    currency: str
+    currency_symbol: str
+    approval_channel: str
+    approver: str = ""
+    source: str = ""
+    text: str = ""
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id, "kind": self.kind,
+            "threshold": format(self.threshold, "f"),
+            "currency": self.currency, "currency_symbol": self.currency_symbol,
+            "approval_channel": self.approval_channel, "approver": self.approver,
+            "source": self.source, "text": self.text, "details": self.details,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ClientRule":
+        details = data.get("details")
+        return cls(
+            rule_id=str(data.get("rule_id") or ""),
+            kind=str(data.get("kind") or ""),
+            threshold=money(data.get("threshold") or "0"),
+            currency=str(data.get("currency") or ""),
+            currency_symbol=str(data.get("currency_symbol") or ""),
+            approval_channel=str(data.get("approval_channel") or ""),
+            approver=str(data.get("approver") or ""),
+            source=str(data.get("source") or ""),
+            text=str(data.get("text") or ""),
+            details=details if isinstance(details, dict) else {},
+        )
+
+
+def extract_client_rules(text: str, *, source: str = "") -> list[ClientRule]:
+    """Structured rules stated explicitly in a client change request.
+
+    Only unambiguous statements carrying the fields each rule needs are
+    accepted; anything else stays unparsed for human review.
+    """
+    body = text or ""
+    return (_extract_missing_item_rule(body, source)
+            + _extract_spoiled_photo_rule(body, source)
+            + _extract_packing_cutoff_rule(body, source))
+
+
+def _extract_missing_item_rule(body: str, source: str) -> list[ClientRule]:
+    m = re.search(
+        r"missing[\s-]+items?[^.\n]{0,80}?(?:over|above|more\s+than|exceed(?:ing)?)\s*"
+        r"([\u20ac$\u00a3])\s*(\d+(?:\.\d+)?)",
+        body, re.I,
+    )
+    if not m:
+        return []
+    symbol, raw = m.group(1), m.group(2)
+    currency = _CURRENCY_BY_SYMBOL.get(symbol, "")
+    channel = re.search(r"approval[^.\n]{0,60}?\bin\s+(#[A-Za-z0-9_-]+)", body, re.I)
+    if not currency or not channel:
+        return []
+    approver = re.search(r"\b([A-Z][A-Za-z]+)'s\s+approval\b", body)
+    return [ClientRule(
+        rule_id="missing-item-approval",
+        kind=MISSING_ITEM_APPROVAL,
+        threshold=money(raw),
+        currency=currency,
+        currency_symbol=symbol,
+        approval_channel=channel.group(1),
+        approver=approver.group(1) if approver else "",
+        source=source,
+        text=m.group(0)[:300],
+    )]
+
+
+def _extract_spoiled_photo_rule(body: str, source: str) -> list[ClientRule]:
+    # The requirement names the photo condition and the card-refund method;
+    # nothing here asserts that photo evidence can be retrieved at runtime.
+    m = re.search(
+        r"spoiled[\s-]+items?[^.\n]{0,60}photo[^.\n]{0,80}refund(?:ed)?\s+to\s+the\s+card",
+        body, re.I,
+    )
+    if not m:
+        return []
+    return [ClientRule(
+        rule_id="spoiled-item-photo-card-refund",
+        kind=SPOILED_ITEM_PHOTO_CARD_REFUND,
+        threshold=Decimal("0"),
+        currency="",
+        currency_symbol="",
+        approval_channel="",
+        source=source,
+        text=m.group(0)[:300],
+        details={"photo_required": True, "payment_method": "card"},
+    )]
+
+
+_WEEKDAY_NAMES = {
+    "monday": "Monday", "tuesday": "Tuesday", "wednesday": "Wednesday",
+    "thursday": "Thursday", "friday": "Friday", "saturday": "Saturday", "sunday": "Sunday",
+}
+
+
+def _extract_packing_cutoff_rule(body: str, source: str) -> list[ClientRule]:
+    # Recorded as requested configuration only: no documented world tool writes
+    # a packing cutoff, so this can never be treated as applied.
+    m = re.search(
+        r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)'s\s+packing\s+cutoff\s+"
+        r"(?:moves?|changes?|shifts?)\s+to\s+"
+        r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+        r"(?:\s+at)?\s+(\d{1,2}):(\d{2})",
+        body, re.I,
+    )
+    if not m:
+        return []
+    hour, minute = int(m.group(3)), int(m.group(4))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return []
+    return [ClientRule(
+        rule_id="packing-cutoff-override",
+        kind=PACKING_CUTOFF_OVERRIDE,
+        threshold=Decimal("0"),
+        currency="",
+        currency_symbol="",
+        approval_channel="",
+        source=source,
+        text=m.group(0)[:300],
+        details={
+            "from_day": _WEEKDAY_NAMES[m.group(1).lower()],
+            "to_day": _WEEKDAY_NAMES[m.group(2).lower()],
+            "time": f"{hour:02d}:{minute:02d}",
+            "requires_write_capability": True,
+        },
+    )]
+
+
+def find_client_rule(rules: Any, kind: str) -> ClientRule | None:
+    if not isinstance(rules, list):
+        return None
+    for item in rules:
+        if not isinstance(item, dict) or str(item.get("kind")) != kind:
+            continue
+        try:
+            return ClientRule.from_dict(item)
+        except Exception:
+            continue
+    return None

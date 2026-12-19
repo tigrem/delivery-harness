@@ -1,0 +1,66 @@
+{
+  "order_id": "larkspur-order-1",
+  "product_id": "larkspur-order-1",
+  "client_name": "Larkspur Pantry",
+  "people": [
+    {
+      "id": "roisin",
+      "display_name": "Róisín · Customer care lead",
+      "role": "customer-care-lead",
+      "suggested_questions": []
+    },
+    {
+      "id": "declan",
+      "display_name": "Declan · Kitchen operations",
+      "role": "kitchen-operations",
+      "suggested_questions": []
+    },
+    {
+      "id": "aoife",
+      "display_name": "Aoife · Accounts",
+      "role": "accounts",
+      "suggested_questions": []
+    },
+    {
+      "id": "tomas",
+      "display_name": "Tomás · Office accounts",
+      "role": "account-manager",
+      "suggested_questions": []
+    }
+  ],
+  "policy_pages": [],
+  "qa": [
+    {
+      "persona_id": "roisin",
+      "name": "roisin",
+      "question": "As customer-care-lead: What outcome and rules define success for this product?",
+      "reply": "We want every customer sorted the same day. Ask me about anything specific.",
+      "covers": [],
+      "relevant": true
+    },
+    {
+      "persona_id": "declan",
+      "name": "declan",
+      "question": "As kitchen-operations: What must be handed to a person, and what are the approval limits and channels?",
+      "reply": "Ask me about the kitchen, cutoffs or what goes in a box.",
+      "covers": [],
+      "relevant": true
+    },
+    {
+      "persona_id": "aoife",
+      "name": "aoife",
+      "question": "As accounts: What reply style, error handling, retries, idempotency, and event deduplication do you require?",
+      "reply": "At 09:00: Refunds and store credit both went up this month in the accounts.",
+      "covers": [],
+      "relevant": true
+    },
+    {
+      "persona_id": "tomas",
+      "name": "tomas",
+      "question": "As account-manager: What outcome and rules define success for this product?",
+      "reply": "I look after our office customers. What would you like to know?",
+      "covers": [],
+      "relevant": true
+    }
+  ]
+}

@@ -30,6 +30,19 @@ def fmt_money(value: Any) -> str:
     return f"${money(value):.2f}"
 
 
+_CURRENCY_SYMBOLS = {"USD": "$", "EUR": "\u20ac", "GBP": "\u00a3"}
+
+
+def fmt_amount(value: Any, currency: str | None) -> str:
+    """Format an amount with its currency.
+
+    An unknown or missing currency is shown as a bare amount - it must never
+    silently default to '$' for a client-rule financial action.
+    """
+    code = (currency or "").strip().upper()
+    return f"{_CURRENCY_SYMBOLS.get(code, '')}{money(value):.2f}"
+
+
 def parse_dt(value: Any) -> datetime:
     """Parse an ISO timestamp/date into an aware UTC datetime."""
     if isinstance(value, datetime):

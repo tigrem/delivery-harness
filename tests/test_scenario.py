@@ -253,6 +253,12 @@ class ScenarioTests(unittest.TestCase):
         r = self._ticket_and_deliver("req-f3a", "T-F3A", "F3", "f3@example.com", "Unworn, wants a refund.")
         self.assertEqual(r["status"], "handled")
         self.assertEqual(ws.statuses[-1]["status"], "waiting_on_customer")
+        # A negated credit follow-up must not issue credit.
+        self.fx.add_ticket("T-F3N", "f3@example.com", "F3",
+                           "I don't want credit, please just cancel.", order_number="F3")
+        rn = self.fx.deliver_ticket("req-f3n", "T-F3N")
+        self.assertEqual(rn["status"], "handled")
+        self.assertEqual(len(ws.credits), 0)
         self.fx.add_ticket("T-F3B", "f3@example.com", "F3", "I'll take the store credit please.",
                            order_number="F3")
         r2 = self.fx.deliver_ticket("req-f3b", "T-F3B")
@@ -274,6 +280,38 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(len(ws.refunds), 1)
         self.assertEqual(ws.refunds[-1]["amount"], "51.95")
         self.assertEqual(ws.statuses[-1]["status"], "solved")
+
+    def test_followup_negated_credit_and_exchange_move_no_money(self):
+        ws = self.fx.world_state
+        self._order("N3", "2026-10-20", [{"line_id": "L1", "name": "Hiking boots",
+                                           "price_paid": "160"}])
+        r = self._ticket_and_deliver("req-n3a", "T-N3A", "N3", "n3@example.com",
+                                     "Unworn, wants a refund.")
+        self.assertEqual(r["status"], "handled")
+        self.assertEqual(ws.statuses[-1]["status"], "waiting_on_customer")
+
+        # Negated credit acceptance must not issue credit.
+        self.fx.add_ticket("T-N3B", "n3@example.com", "N3", "No credit please.",
+                           order_number="N3")
+        self.fx.deliver_ticket("req-n3b", "T-N3B")
+        self.assertEqual(len(ws.credits), 0)
+        self.assertEqual(len(ws.labels), 0)
+
+        # Negated exchange acceptance must not arrange an exchange.
+        self.fx.add_ticket("T-N3C", "n3@example.com", "N3", "I won't accept the exchange.",
+                           order_number="N3")
+        self.fx.deliver_ticket("req-n3c", "T-N3C")
+        self.assertEqual(len(ws.exchanges), 0)
+        self.assertEqual(len(ws.credits), 0)
+        self.assertEqual(len(ws.refunds), 0)
+        self.assertEqual(len(ws.approval_requests), 0)
+        self.assertEqual(self.fx.store.query_all("SELECT * FROM financial_actions"), [])
+
+        # A clearly affirmative exchange acceptance still works.
+        self.fx.add_ticket("T-N3D", "n3@example.com", "N3", "Exchange please.",
+                           order_number="N3")
+        self.fx.deliver_ticket("req-n3d", "T-N3D")
+        self.assertEqual(len(ws.exchanges), 1)
 
     def test_gift_credit_passes_customer_id_to_world(self):
         ws = self.fx.world_state

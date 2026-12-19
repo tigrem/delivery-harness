@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 import unittest
 from unittest.mock import patch
@@ -250,6 +251,36 @@ class ChangeRecoveryTests(unittest.TestCase):
         self.assertEqual(r["status"], "handled", r)
         self.assertEqual(r["served_by_version"], "1.1.0")
         self.assertEqual(self.fx.world_state.refunds[-1]["amount"], "92.00")
+
+    def test_unrecognized_change_is_not_activated_or_reported(self):
+        self._submit_change(order_id="change-unknown",
+                            text="Please add a green banner to the internal dashboard.")
+        change = self._wait_change("change-unknown", "needs_review")
+        self.assertEqual(json.loads(change["parsed_json"]), {"recognized": False})
+        # Base policy keeps serving; the candidate exists but is inactive.
+        self.assertEqual(self._active_version(), "1.0.0")
+        candidate = self.fx.store.query_one(
+            "SELECT * FROM policies WHERE product_id=? AND version='1.1.0'", (self.product,))
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate["active"], 0)
+        # Nothing was released or reported to the platform.
+        self.assertEqual(self._releases("1.1.0"), [])
+        self.assertEqual(self.fx.world_state.change_reports, [])
+        row = self.fx.store.get_order("change-unknown")
+        self.assertEqual(row["stage"], "change_needs_review")
+        self.assertIsNone(row["release_version"])
+        self.assertIn("not understood", row["note"])
+
+    def test_unrecognized_change_stays_unreported_after_restart(self):
+        self._submit_change(order_id="change-unknown",
+                            text="Please add a green banner to the internal dashboard.")
+        self._wait_change("change-unknown", "needs_review")
+        self.fx.restart_core()
+        resume_orders(self.fx.store, self.fx.orch)
+        self.fx.drain(0.4)
+        self.assertEqual(self.fx.world_state.change_reports, [])
+        self.assertEqual(self._active_version(), "1.0.0")
+        self.assertEqual(self.fx.store.get_change_order("change-unknown")["state"], "needs_review")
 
 
 if __name__ == "__main__":

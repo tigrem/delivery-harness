@@ -1,0 +1,30 @@
+# Keep secrets and runtime state out of the image build context.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.secret
+tokens*.json
+secrets*.json
+
+# Runtime state and audit output
+data/
+artifacts/
+runs/
+logs/
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+
+# Source-control and local tooling noise
+.git/
+.gitignore
+.pytest_cache/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+.vscode/

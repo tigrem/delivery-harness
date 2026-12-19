@@ -10,12 +10,15 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from .desk import RefundDesk
+from .desk import RefundDesk, _structure_summary
 from .discovery import is_halden_order, run_discovery
 from .mcp_client import McpAuthError
 from .policy import (
-    PolicyConfig, apply_change_request, next_minor_version,
+    PACKING_CUTOFF_OVERRIDE, PolicyConfig, apply_change_request, extract_client_rules,
+    next_minor_version,
 )
+from .product_gen import generate_product
+from .product_repo import ProductRepository, ProductRepositoryError
 from .selftest import run_self_checks
 from .store import Store
 from .util import json_dumps, parse_dt, utc_now_iso
@@ -33,6 +36,16 @@ def _git_sha() -> str:
 
 def _repo_url() -> str:
     return "https://github.com/tigrem/delivery-harness"
+
+
+def _remote_identity(url: str) -> str:
+    value = (url or "").strip().rstrip("/")
+    if value.endswith(".git"):
+        value = value[:-4]
+    value = value.replace("\\", "/").replace(":", "/")
+    parts = [p for p in value.split("/")
+             if p and p.lower() not in ("https", "http", "ssh", "git", "git@")]
+    return "/".join(parts[-2:]).lower()
 
 
 # A change order is recoverable until it is confirmed or definitively rejected.
@@ -65,11 +78,28 @@ def _report_error_outcome(exc: Exception) -> str:
 
 
 class Orchestrator:
-    def __init__(self, store: Store, artifacts_dir: Path, *, max_workers: int = 8):
+    def __init__(self, store: Store, artifacts_dir: Path, *, max_workers: int = 8,
+                 diagnostic: bool = False, product_repos_dir: Path | None = None,
+                 product_git_remote: str = ""):
         self.store = store
         self.artifacts_dir = artifacts_dir
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        self.desk = RefundDesk(store, artifacts_dir)
+        self.diagnostic = diagnostic
+        self.product_repos_dir = product_repos_dir
+        self.product_git_remote = product_git_remote
+        if product_repos_dir is not None:
+            root = Path(product_repos_dir).resolve()
+            harness_root = Path(__file__).resolve().parents[1]
+            if root == harness_root or harness_root in root.parents:
+                raise ValueError(
+                    "product repository root must be outside the harness repository")
+            if (product_git_remote
+                    and _remote_identity(product_git_remote) == _remote_identity(_repo_url())):
+                raise ValueError(
+                    "product git remote must differ from the harness repository remote")
+        self._generation_locks: dict[str, threading.Lock] = {}
+        self._generation_locks_guard = threading.Lock()
+        self.desk = RefundDesk(store, artifacts_dir, diagnostic=diagnostic)
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="harness-order")
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -130,7 +160,51 @@ class Orchestrator:
         token = world.get(token_key) or world.get("app_token") or world.get("factory_token") or ""
         if not mcp_url:
             raise WorldError("submit_order world missing mcp_url")
-        return WorldClient(mcp_url, token, artifacts_dir=self.artifacts_dir, label=token_key)
+        return WorldClient(mcp_url, token, artifacts_dir=self.artifacts_dir,
+                           label=token_key, diagnostic=self.diagnostic)
+
+    def _product_repository(self, product_id: str) -> ProductRepository | None:
+        if not self.product_repos_dir:
+            return None
+        return ProductRepository(self.product_repos_dir, product_id,
+                                 remote=self.product_git_remote)
+
+    def _generation_lock(self, product_id: str) -> threading.Lock:
+        with self._generation_locks_guard:
+            lock = self._generation_locks.get(product_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._generation_locks[product_id] = lock
+            return lock
+
+    def _product_repo_url(self, product_id: str) -> str:
+        repo = self._product_repository(product_id)
+        if repo is None:
+            raise ProductRepositoryError(
+                "product repository configuration is required; set SIMHOURS_WORKDIR")
+        return repo.url
+
+    def _generate_product(self, *, product_id: str, client_name: str, order_id: str,
+                          version: str, mold: dict[str, Any], policy_record: dict[str, Any],
+                          expected_rule_kinds: list[str]) -> tuple[str, str]:
+        """Generate, check and commit the product version; returns (repo_url, commit)."""
+        repo = self._product_repository(product_id)
+        if repo is None:
+            raise ProductRepositoryError(
+                "product repository configuration is required; set SIMHOURS_WORKDIR")
+        with self._generation_lock(product_id):
+            files = generate_product(product_id=product_id, client_name=client_name,
+                                     version=version, mold=mold, policy_record=policy_record,
+                                     expected_rule_kinds=expected_rule_kinds)
+            repo.ensure()
+            repo.write_files(files)
+            passed, output = repo.run_checks()
+            if not passed:
+                raise RuntimeError(
+                    f"generated product checks failed for {product_id} {version}: {output}")
+            commit = repo.record_version(order_id=order_id, version=version,
+                                         title=f"{client_name} {product_id}")
+            return repo.url, commit
 
     def _process_new_order(self, order_id: str) -> None:
         row = self.store.get_order(order_id)
@@ -150,10 +224,10 @@ class Orchestrator:
             view, base_cfg, mold = run_discovery(
                 world, self.store, order_id=order_id, product_id=product_id,
                 client_name=client_name, request_text=request_text,
-                artifacts_dir=self.artifacts_dir,
+                artifacts_dir=self.artifacts_dir, diagnostic=self.diagnostic,
             )
             path = self.artifacts_dir / "views" / f"{order_id}.json"
-            self._write_json(path, view)
+            self._write_json(path, _structure_summary(view) if self.diagnostic else view)
             self._stage(product_id=product_id, order_id=order_id, stage="analyse+discover",
                         version="1.0.0", outcome="ok", duration_s=time.monotonic() - t0,
                         detail=f"{mold.get('questions_asked', 0)} questions asked")
@@ -161,14 +235,21 @@ class Orchestrator:
             # Build stage: turn mold into versioned policy/app registry entry.
             t1 = time.monotonic()
             self.store.update_order(order_id, state="building", stage="implement")
+            is_halden_client = mold.get("client_profile") == "halden"
             build_manifest = {
                 "product_id": product_id, "version": "1.0.0", "built_at": utc_now_iso(),
                 "engine": "halden_harness.desk.RefundDesk", "policy": base_cfg.to_dict(),
-                "mold_schema": mold.get("schema"), "rules": [f"R{i}" for i in range(1, 13)],
+                "mold_schema": mold.get("schema"),
+                "client_profile": mold.get("client_profile") or "generic",
+                "rules": [f"R{i}" for i in range(1, 13)] if is_halden_client else [],
+                "rules_source": "client-discovery" if is_halden_client else "engine-default",
                 "deterministic": True, "model_used": False, "test_mode": True,
             }
             self._write_json(self.artifacts_dir / "builds" / product_id / "1.0.0.json", build_manifest)
-            self.store.add_policy(product_id, "1.0.0", json_dumps(base_cfg.to_dict()), active=False)
+            policy_record = {**base_cfg.to_dict(),
+                             "client_profile": mold.get("client_profile") or "generic",
+                             "approval_threshold_source": "client" if is_halden_client else "engine-default"}
+            self.store.add_policy(product_id, "1.0.0", json_dumps(policy_record), active=False)
             self._stage(product_id=product_id, order_id=order_id, stage="plan+implement",
                         version="1.0.0", outcome="ok", duration_s=time.monotonic() - t1,
                         detail="deterministic Decimal policy engine built from mold")
@@ -190,21 +271,41 @@ class Orchestrator:
                 self.store.audit("practice_reset_error", {"error": str(e)}, order_id=order_id, product_id=product_id)
             gate_record = {"product_id": product_id, "version": "1.0.0", "ts": utc_now_iso(),
                            "checks_passed": gate.get("passed"), "checks": gate.get("checks"),
+                           "checks_scope": "client-rules" if is_halden_client else "engine-default",
                            "practice_reset": practice_note}
             self._write_json(self.artifacts_dir / "gates" / f"{product_id}-1.0.0.json", gate_record)
             self._stage(product_id=product_id, order_id=order_id, stage="evaluate+gate",
                         version="1.0.0", outcome="passed" if gate.get("passed") else "failed",
                         duration_s=time.monotonic() - t2, detail=practice_note)
+            if self.diagnostic:
+                # No activation, release, build-complete or live report in diagnostic mode.
+                self.store.update_order(
+                    order_id, state="failed", stage="diagnostic_stop",
+                    note="Diagnostic mode: build not deployed; no policy activated or released.",
+                )
+                self.store.audit("diagnostic_build_stopped", {"version": "1.0.0"},
+                                 order_id=order_id, product_id=product_id)
+                return
 
-            # Deploy stage: activate the policy just before releasing so the first delivery is served.
+            # Deploy stage: generate/check the product, then activate its policy.
             t3 = time.monotonic()
             self.store.update_order(order_id, state="deploying", stage="deploy")
+            policy_row = self.store.query_one(
+                "SELECT config_json FROM policies WHERE product_id=? AND version='1.0.0'",
+                (product_id,),
+            )
+            repo_url, product_commit = self._generate_product(
+                product_id=product_id, client_name=client_name or "client",
+                order_id=order_id, version="1.0.0", mold=mold,
+                policy_record=json.loads((policy_row or {}).get("config_json") or "{}"),
+                expected_rule_kinds=[],
+            )
             self.store.activate_policy(product_id, "1.0.0")
             release = {
                 "version": "1.0.0",
                 "product_id": product_id,
-                "repo_url": _repo_url(),
-                "commit_sha": _git_sha(),
+                "repo_url": repo_url,
+                "commit_sha": product_commit,
                 "notes": ("Halden Trail refund desk: deterministic Decimal policy engine implementing "
                           "R1-R12, approval limit $250, $8 label fee, test mode only; built via discovery mold."),
             }
@@ -241,6 +342,20 @@ class Orchestrator:
         if not row:
             return
         product_id = str(row.get("product_id") or order_id)
+        if self.diagnostic:
+            change = self.store.get_change_order(order_id)
+            if change and str(change.get("state") or "") not in CHANGE_TERMINAL_STATES:
+                self._hold_change_for_review(
+                    order_id, product_id,
+                    target=str(change.get("target_version") or ""),
+                    base=str(change.get("base_version") or ""),
+                    reason="Diagnostic mode: change not applied.",
+                    event="change_diagnostic_hold",
+                )
+            elif not change:
+                self.store.update_order(order_id, state="failed", stage="diagnostic_stop",
+                                        note="Diagnostic mode: change order not processed.")
+            return
         lock = self._product_lock(product_id)
         lock.acquire()
         try:
@@ -342,7 +457,13 @@ class Orchestrator:
         order_id = str(row["order_id"])
         product_id = str(row.get("product_id") or order_id)
         base_version = str(base_row["version"])
-        base_cfg = PolicyConfig.from_dict(json.loads(base_row["config_json"]))
+        try:
+            base_record = json.loads(base_row["config_json"] or "{}")
+        except Exception:
+            base_record = {}
+        if not isinstance(base_record, dict):
+            base_record = {}
+        base_cfg = PolicyConfig.from_dict(base_record)
         target_version = next_minor_version(base_version)
         t0 = time.monotonic()
         config, parsed_changes = apply_change_request(
@@ -373,7 +494,20 @@ class Orchestrator:
 
         commit = _git_sha()
         endpoints = self._change_endpoints(row, base_version)
-        config_json = json_dumps(config.to_dict())
+        threshold_source = str(base_record.get("approval_threshold_source") or "engine-default")
+        if "approval_threshold" in parsed_changes:
+            # An explicit client change order established the limit.
+            threshold_source = "client"
+        client_profile = str(base_record.get("client_profile") or "halden")
+        client_rules = [r.to_dict() for r in extract_client_rules(
+            str(row.get("request_text") or ""), source=f"change_order:{order_id}")]
+        policy_record = {**config.to_dict(),
+                         "client_profile": client_profile,
+                         "approval_threshold_source": threshold_source}
+        if client_rules:
+            # Stored on the candidate for review; never active by itself.
+            policy_record["client_rules"] = client_rules
+        config_json = json_dumps(policy_record)
         self.store.create_change_order({
             "order_id": order_id, "product_id": product_id,
             "base_version": base_version, "target_version": target_version,
@@ -383,6 +517,58 @@ class Orchestrator:
         })
         # The candidate is registered but stays inactive until the platform confirms the report.
         self.store.add_policy(product_id, target_version, config_json, active=False)
+        if not parsed_changes.get("recognized"):
+            reason = "Change request was not understood."
+            event = "change_unrecognized"
+        elif client_profile != "halden":
+            # The Halden parser may have recognised numbers, but this client's
+            # rules are not represented in the candidate policy.
+            reason = ("Change request was parsed by the Halden engine, but this client's rules "
+                      "are not represented in the candidate policy.")
+            event = "change_review_required"
+        elif client_rules:
+            # Client-specific rules are never auto-activated, whatever the profile.
+            reason = ("Change request carries client-specific rules that require review "
+                      "before activation.")
+            event = "change_review_required"
+        else:
+            reason = ""
+            event = ""
+        if reason:
+            if any(r.get("kind") == PACKING_CUTOFF_OVERRIDE for r in client_rules):
+                reason += (" The packing-cutoff change has no documented schedule-write tool; "
+                           "a person must apply it.")
+                self.store.audit(
+                    "change_capability_missing",
+                    {"capability": "packing cutoff update",
+                     "rule_kind": PACKING_CUTOFF_OVERRIDE,
+                     "required_action": "a person must apply the schedule change"},
+                    order_id=order_id, product_id=product_id,
+                )
+            self._hold_change_for_review(order_id, product_id, target=target_version,
+                                         base=base_version, reason=reason, event=event)
+            self._stage(product_id=product_id, order_id=order_id, stage="change_build+gate",
+                        version=target_version, outcome="needs_review",
+                        duration_s=time.monotonic() - t0,
+                        detail="change requires review; policy not activated or reported")
+            return self.store.get_change_order(order_id)
+        try:
+            _, product_commit = self._generate_product(
+                product_id=product_id,
+                client_name=str(row.get("client_name") or "client"),
+                order_id=order_id, version=target_version, mold=mold_update,
+                policy_record=json.loads(config_json),
+                expected_rule_kinds=[str(r.get("kind")) for r in client_rules
+                                     if isinstance(r, dict)],
+            )
+        except Exception as e:
+            self.store.update_change_order(order_id, state="failed", last_error=str(e)[:500])
+            self.store.update_order(order_id, state="failed", stage="change_product_failed",
+                                    note=f"Generated product failed: {str(e)[:400]}")
+            self.store.audit("change_product_failed", {"error_type": type(e).__name__},
+                             order_id=order_id, product_id=product_id)
+            return None
+        self.store.update_change_order(order_id, commit_sha=product_commit)
         self.store.update_order(
             order_id, state="deploying", stage="change_candidate_prepared",
             note=(f"Candidate {target_version} prepared; {base_version} stays active until "
@@ -397,6 +583,38 @@ class Orchestrator:
                          order_id=order_id, product_id=product_id)
         return self.store.get_change_order(order_id)
 
+    def _hold_change_for_review(self, order_id: str, product_id: str, *, target: str,
+                                base: str, reason: str, event: str,
+                                reported: bool = False,
+                                extra: dict[str, Any] | None = None) -> None:
+        self.store.update_change_order(order_id, state="needs_review")
+        report_state = (f"the platform report for {target} was already sent and cannot be undone"
+                        if reported else f"{target} was not reported live")
+        self.store.update_order(
+            order_id, state="deploying", stage="change_needs_review",
+            note=(f"{reason} {report_state}. {base} is the active policy; "
+                  "manual review required."),
+        )
+        self.store.audit(event, {"target": target, "base": base, "reason": reason,
+                                 "reported_to_platform": reported, **(extra or {})},
+                         order_id=order_id, product_id=product_id)
+
+    def _change_client_profile(self, change: dict[str, Any]) -> str:
+        try:
+            record = json.loads(change.get("config_json") or "{}")
+        except Exception:
+            record = {}
+        if isinstance(record, dict) and record.get("client_profile"):
+            return str(record["client_profile"])
+        active = self.store.active_policy(str(change.get("product_id") or ""))
+        if active:
+            try:
+                return str(json.loads(active.get("config_json") or "{}").get("client_profile")
+                           or "halden")
+            except Exception:
+                return "halden"
+        return "halden"
+
     def _advance_change(self, row: dict[str, Any], change: dict[str, Any]) -> None:
         order_id = str(row["order_id"])
         for _ in range(10):
@@ -405,6 +623,19 @@ class Orchestrator:
                 return
             state = str(change.get("state") or "")
             if state in CHANGE_TERMINAL_STATES:
+                return
+            if state in ("prepared", "report_pending", "reported") \
+                    and self._change_client_profile(change) != "halden":
+                # Never resume a generic change into reporting/activation: the
+                # Halden parser's numbers are not this client's rules.
+                self._hold_change_for_review(
+                    order_id, str(change.get("product_id") or row.get("product_id") or ""),
+                    target=str(change.get("target_version") or ""),
+                    base=str(change.get("base_version") or ""),
+                    reason=("Generic client change cannot be resumed automatically; its "
+                            "requested rules are not represented in the candidate policy."),
+                    event="change_review_required",
+                )
                 return
             if state == "prepared":
                 self.store.add_policy(
@@ -432,6 +663,23 @@ class Orchestrator:
                     return
                 continue
             if state == "activated":
+                product_id = str(change.get("product_id") or row.get("product_id") or order_id)
+                base_version = str(change.get("base_version") or "")
+                target_version = str(change.get("target_version") or "")
+                if self._change_client_profile(change) != "halden":
+                    # The candidate was activated before review. Restore the base
+                    # policy; the already-sent platform report cannot be undone.
+                    if base_version:
+                        self.store.activate_policy(product_id, base_version)
+                    self._hold_change_for_review(
+                        order_id, product_id, target=target_version, base=base_version,
+                        reason="Generic change was activated before review; restored the base policy",
+                        event="change_activated_generic_rollback",
+                        reported=True,
+                        extra={"restored_version": base_version,
+                               "external_report": "already sent; cannot be undone by the harness"},
+                    )
+                    return
                 self._finalize_change(row, change)
                 return
             return
@@ -567,7 +815,8 @@ class Orchestrator:
         except Exception:
             report_res = None
         release = {
-            "version": target, "product_id": product_id, "repo_url": _repo_url(),
+            "version": target, "product_id": product_id,
+            "repo_url": self._product_repo_url(product_id),
             "commit_sha": change.get("commit_sha") or "",
             "notes": ("Holiday policy change: 45-day full-refund window for orders delivered "
                       "Nov 15-Dec 31, 10% late-return store-credit bonus after label fee, "

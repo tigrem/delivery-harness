@@ -79,6 +79,13 @@ CREATE TABLE IF NOT EXISTS financial_actions (
     created_at TEXT,
     updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS financial_claims (
+    claim_key TEXT PRIMARY KEY,
+    action_key TEXT,
+    action_type TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
 CREATE TABLE IF NOT EXISTS releases (
     product_id TEXT,
     version TEXT,
@@ -156,11 +163,79 @@ CREATE INDEX IF NOT EXISTS idx_change_state ON change_orders(state);
 """
 
 
+DIAGNOSTIC_REDACTED = "[redacted]"
+
+_SAFE_TEXT_KEYS = frozenset({
+    "action", "action_type", "tool", "status", "version", "target", "base",
+    "restored_version", "capability", "required_action", "persona", "rule_kind",
+    "surface", "kind", "outcome", "decision", "reason", "request_id", "week",
+    "type", "shape", "reviewer", "approval_id", "local_approval_id", "ignored",
+    "external_report", "reported_to_platform", "event", "rule_id", "threshold",
+    "currency", "currency_symbol", "approval_channel", "client_profile",
+    "approval_threshold_source", "active_version", "from_day", "to_day", "time",
+})
+
+
+def redact_text(value: Any) -> Any:
+    return DIAGNOSTIC_REDACTED if isinstance(value, str) and value else value
+
+
+def redact_payload(value: Any, key: str = "", depth: int = 0) -> Any:
+    """Keep keys, types and safe metadata; redact free-text values."""
+    if key == "structure":
+        return value
+    if depth > 5:
+        return type(value).__name__
+    if isinstance(value, dict):
+        return {str(k): redact_payload(v, str(k), depth + 1)
+                for k, v in list(value.items())[:40]}
+    if isinstance(value, list):
+        return [redact_payload(v, key, depth + 1) for v in value[:20]]
+    if isinstance(value, str):
+        return value if key in _SAFE_TEXT_KEYS and len(value) <= 300 else DIAGNOSTIC_REDACTED
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return type(value).__name__
+
+
+def redact_world(world: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in (world or {}).items():
+        name = str(k).lower()
+        if isinstance(v, str) and any(h in name for h in ("token", "secret", "key", "password")):
+            out[str(k)] = DIAGNOSTIC_REDACTED
+        elif isinstance(v, (dict, list)):
+            out[str(k)] = redact_payload(v)
+        else:
+            out[str(k)] = v
+    return out
+
+
+def redact_policy_record(record: dict[str, Any]) -> dict[str, Any]:
+    out = dict(record or {})
+    rules = out.get("client_rules")
+    if isinstance(rules, list):
+        cleaned = []
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            r = dict(rule)
+            for field in ("text", "source"):
+                if r.get(field):
+                    r[field] = DIAGNOSTIC_REDACTED
+            cleaned.append(r)
+        out["client_rules"] = cleaned
+    return out
+
+
 class Store:
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, *, diagnostic: bool = False):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self.diagnostic = diagnostic
+        # Secrets needed only by the live process; never written in diagnostic mode.
+        self._runtime_world: dict[str, dict[str, Any]] = {}
         self._init()
 
     def _conn(self) -> sqlite3.Connection:
@@ -203,10 +278,29 @@ class Store:
 
     # Orders
     def get_order(self, order_id: str) -> dict[str, Any] | None:
-        return self.query_one("SELECT * FROM orders WHERE order_id=?", (order_id,))
+        row = self.query_one("SELECT * FROM orders WHERE order_id=?", (order_id,))
+        if row and self.diagnostic and order_id in self._runtime_world:
+            row["world_json"] = json_dumps(self._runtime_world[order_id])
+        return row
+
+    def runtime_world(self, order_id: str, stored_json: str | None) -> dict[str, Any]:
+        """World configuration for the live process (memory in diagnostic mode)."""
+        if self.diagnostic and order_id in self._runtime_world:
+            return dict(self._runtime_world[order_id])
+        try:
+            data = json.loads(stored_json or "{}")
+        except Exception:
+            data = {}
+        return data if isinstance(data, dict) else {}
 
     def create_order(self, order: dict[str, Any], response: dict[str, Any]) -> bool:
         now = utc_now_iso()
+        world = order.get("world") or {}
+        request_text = order.get("request_text")
+        if self.diagnostic:
+            self._runtime_world[str(order["order_id"])] = dict(world) if isinstance(world, dict) else {}
+            world = redact_world(self._runtime_world[str(order["order_id"])])
+            request_text = redact_text(request_text)
         with self._lock:
             with self._connection() as c:
                 cur = c.execute(
@@ -216,7 +310,7 @@ class Store:
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         order["order_id"], order.get("run_id"), order.get("kind"), order.get("product_id"),
-                        order.get("client_name"), order.get("request_text"), json_dumps(order.get("world") or {}),
+                        order.get("client_name"), request_text, json_dumps(world),
                         order.get("virtual_now"), "queued", "queued", "", None,
                         json_dumps(response), now, now,
                     ),
@@ -226,6 +320,8 @@ class Store:
     def update_order(self, order_id: str, **fields: Any) -> None:
         if not fields:
             return
+        if self.diagnostic and "note" in fields:
+            fields["note"] = redact_text(fields["note"])
         fields["updated_at"] = utc_now_iso()
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = tuple(fields.values()) + (order_id,)
@@ -233,6 +329,16 @@ class Store:
 
     # Change orders (recoverable report/reconcile state machine)
     def create_change_order(self, record: dict[str, Any]) -> None:
+        if self.diagnostic:
+            record = dict(record)
+            try:
+                record["config_json"] = json_dumps(
+                    redact_policy_record(json.loads(record.get("config_json") or "{}")))
+            except Exception:
+                record["config_json"] = json_dumps({})
+            for name in ("last_error", "report_json"):
+                if record.get(name):
+                    record[name] = redact_text(record[name])
         now = utc_now_iso()
         with self._lock:
             with self._connection() as c:
@@ -260,6 +366,16 @@ class Store:
     def update_change_order(self, order_id: str, **fields: Any) -> None:
         if not fields:
             return
+        if self.diagnostic:
+            if fields.get("config_json"):
+                try:
+                    fields["config_json"] = json_dumps(
+                        redact_policy_record(json.loads(fields["config_json"])))
+                except Exception:
+                    fields["config_json"] = json_dumps({})
+            for name in ("last_error", "report_json"):
+                if fields.get(name):
+                    fields[name] = redact_text(fields[name])
         fields["updated_at"] = utc_now_iso()
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = tuple(fields.values()) + (order_id,)
@@ -267,7 +383,8 @@ class Store:
 
     def pending_change_orders(self) -> list[dict[str, Any]]:
         return self.query_all(
-            "SELECT * FROM change_orders WHERE state NOT IN ('confirmed','failed') ORDER BY created_at"
+            "SELECT * FROM change_orders WHERE state NOT IN "
+            "('confirmed','failed','needs_review','rejected','rules_active') ORDER BY created_at"
         )
 
     def activate_change_policy(self, order_id: str, product_id: str, version: str) -> None:
@@ -293,6 +410,10 @@ class Store:
 
     def save_delivery(self, request_id: str, product_id: str, kind: str, virtual_now: str,
                       payload: Any, result: dict[str, Any]) -> None:
+        if self.diagnostic:
+            payload = redact_payload(payload)
+            result = {"status": result.get("status"),
+                      "served_by_version": result.get("served_by_version")}
         now = utc_now_iso()
         with self._lock:
             with self._connection() as c:
@@ -314,6 +435,8 @@ class Store:
     # Webhooks
     def record_webhook(self, webhook_id: str, event_type: str, logical_key: str, body: Any) -> bool:
         """Return True if newly inserted, False if already recorded."""
+        if self.diagnostic:
+            body = redact_payload(body)
         now = utc_now_iso()
         with self._lock:
             with self._connection() as c:
@@ -337,6 +460,9 @@ class Store:
                 return True
 
     def mark_webhook(self, webhook_id: str, processed: bool, result: Any = None, error: str | None = None) -> None:
+        if self.diagnostic:
+            result = redact_payload(result)
+            error = redact_text(error)
         self.execute(
             """UPDATE webhooks SET processed=?, result_json=?, last_error=?,
                attempts=attempts+1 WHERE webhook_id=?""",
@@ -348,6 +474,9 @@ class Store:
 
     # Approvals
     def save_approval(self, approval: dict[str, Any]) -> None:
+        if self.diagnostic:
+            approval = dict(approval)
+            approval["context"] = redact_payload(approval.get("context") or {})
         now = utc_now_iso()
         with self._lock:
             with self._connection() as c:
@@ -369,6 +498,11 @@ class Store:
         return self.query_one("SELECT * FROM approvals WHERE approval_id=?", (approval_id,))
 
     def update_approval(self, approval_id: str, **fields: Any) -> None:
+        if self.diagnostic and fields.get("context_json"):
+            try:
+                fields["context_json"] = json_dumps(redact_payload(json.loads(fields["context_json"])))
+            except Exception:
+                fields["context_json"] = json_dumps({})
         fields["updated_at"] = utc_now_iso()
         cols = ", ".join(f"{k}=?" for k in fields)
         self.execute(f"UPDATE approvals SET {cols} WHERE approval_id=?", tuple(fields.values()) + (approval_id,))
@@ -410,10 +544,39 @@ class Store:
                 return None
 
     def finish_action(self, action_key: str, status: str, result: Any = None) -> None:
+        if self.diagnostic:
+            result = redact_payload(result)
         self.execute(
             "UPDATE financial_actions SET status=?, result_json=?, updated_at=? WHERE action_key=?",
             (status, json_dumps(result), utc_now_iso(), action_key),
         )
+
+    def claim_financial_action(self, claim_key: str, action_key: str, action_type: str) -> str:
+        """Atomically claim one business identity for one money action type.
+
+        Returns ``claimed`` (first action), ``same`` (retry of the same action)
+        or ``conflict`` (another action already owns this business identity).
+        The primary-key insert is the atomic gate; the row is read in the same
+        transaction after the insert attempt.
+        """
+        now = utc_now_iso()
+        with self._lock:
+            with self._connection() as c:
+                cur = c.execute(
+                    """INSERT OR IGNORE INTO financial_claims
+                       (claim_key, action_key, action_type, created_at, updated_at)
+                       VALUES (?,?,?,?,?)""",
+                    (claim_key, action_key, action_type, now, now),
+                )
+                if cur.rowcount > 0:
+                    return "claimed"
+                row = c.execute(
+                    "SELECT action_key, action_type FROM financial_claims WHERE claim_key=?",
+                    (claim_key,),
+                ).fetchone()
+                if row and str(row["action_key"]) == action_key:
+                    return "same"
+                return "conflict"
 
     # Releases and policies
     def add_release(self, product_id: str, version: str, order_id: str, run_id: str | None,
@@ -431,6 +594,11 @@ class Store:
                 )
 
     def add_policy(self, product_id: str, version: str, config_json: str, active: bool) -> None:
+        if self.diagnostic:
+            try:
+                config_json = json_dumps(redact_policy_record(json.loads(config_json or "{}")))
+            except Exception:
+                config_json = json_dumps({})
         now = utc_now_iso()
         with self._lock:
             with self._connection() as c:
@@ -455,6 +623,9 @@ class Store:
 
     # Conversations and audit
     def add_conversation(self, order_id: str, persona_id: str, name: str, question: str, reply: str) -> None:
+        if self.diagnostic:
+            question = redact_text(question)
+            reply = redact_text(reply)
         self.execute(
             "INSERT INTO conversations (order_id, persona_id, name, question, reply, created_at) VALUES (?,?,?,?,?,?)",
             (order_id, persona_id, name, question, reply, utc_now_iso()),
@@ -464,6 +635,8 @@ class Store:
         return self.query_all("SELECT * FROM conversations WHERE order_id=? ORDER BY id", (order_id,))
 
     def audit(self, event: str, data: Any = None, order_id: str | None = None, product_id: str | None = None) -> None:
+        if self.diagnostic:
+            data = redact_payload(data)
         self.execute(
             "INSERT INTO audit (ts, order_id, product_id, event, data_json) VALUES (?,?,?,?,?)",
             (utc_now_iso(), order_id, product_id, event, json_dumps(data or {})),
@@ -471,6 +644,8 @@ class Store:
 
     # Pending tasks
     def save_pending_task(self, task_key: str, kind: str, payload: Any) -> None:
+        if self.diagnostic:
+            payload = redact_payload(payload)
         now = utc_now_iso()
         self.execute(
             """INSERT INTO pending_tasks (task_key, kind, payload_json, status, created_at, updated_at)
@@ -501,6 +676,8 @@ class Store:
             return None
 
     def save_offer(self, offer_key: str, state: Any) -> None:
+        if self.diagnostic:
+            state = redact_payload(state)
         self.execute(
             """INSERT INTO offers (offer_key, state_json, updated_at) VALUES (?,?,?)
                ON CONFLICT(offer_key) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at""",

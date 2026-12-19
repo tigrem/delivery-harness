@@ -53,6 +53,25 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(extract_ticket({"result": {"text": "I changed my mind"}})["text"],
                          "I changed my mind")
 
+    def test_negated_financial_requests(self):
+        cases = [
+            ("I don't want a refund", False, False),
+            ("Please do not refund me", False, False),
+            ("I don't need store credit", False, False),
+            ("I don't want store credit; please refund \u20ac20", True, False),
+            ("No credit, refund \u20ac10 to my card", True, False),
+            ("I want a refund", True, False),
+        ]
+        for text, refund, credit in cases:
+            a = analyze_message(text)
+            self.assertEqual((a.wants_refund, a.wants_credit), (refund, credit), text)
+
+        # Acceptance of an offer is also negation-aware.
+        self.assertFalse(analyze_message("No credit please.").accept_credit)
+        self.assertFalse(analyze_message("I won't accept the exchange.").accept_exchange)
+        self.assertTrue(analyze_message("I'll take the credit.").accept_credit)
+        self.assertTrue(analyze_message("Exchange please.").accept_exchange)
+
     def test_injury_paraphrases(self):
         for text in (
             "I burned my hand on the stove",

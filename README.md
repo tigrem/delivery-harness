@@ -1,4 +1,4 @@
-# Halden Trail — Verified Delivery Harness (TRP2 Week 2 Interim)
+# Verified Delivery Harness - TRP2 Week 2 Final
 
 A deterministic **Factory contract v1** delivery harness and Halden Trail refund desk,
 implementing returns policy R1–R12, the holiday change order, approvals, signed webhooks,
@@ -56,6 +56,28 @@ See `REPORT.md` for the requirement-to-test map and the latest recorded result.
    with `Authorization: Bearer <relay key>`, verifies required Relay tools exist, and
    polls the inbox. Use **Check health**, **Check contract**, **Start run**, and (after
    the run closes) **Mark run / Submit** in Sim Hours as appropriate.
+
+### Reviewing a held client change
+
+Changes for generic clients are held in `needs_review`; they are never auto-activated. An operator reviews the candidate and decides explicitly (JSON output):
+
+```powershell
+python -m halden_harness --review list
+python -m halden_harness --review show --order <change-order-id>
+python -m halden_harness --review approve --order <change-order-id> --reviewer "<name>"
+python -m halden_harness --review reject --order <change-order-id> --reviewer "<name>" --reason "<why>"
+```
+
+Approval installs the reviewed client rules on the existing policy and records `change_review_approved`. It does not create a release, report the change live, or regenerate the product repository: the order note and audit record carry `product_update: pending`. A subsequent product regeneration and validation is required, and the approved rules must not be represented as a released product change until that happens. Unsupported capabilities (photo evidence, packing-cutoff writes) stay listed as warnings, and rejection leaves the active policy unchanged.
+
+### Product repositories
+
+Generated product code is written to a local Git repository per product under `SIMHOURS_WORKDIR/<product_id>/`.
+
+- `SIMHOURS_WORKDIR` - directory holding product repositories and working files. It is required before a build can be released; if unset, the release fails explicitly instead of recording the harness repository.
+- `SIMHOURS_GIT_REMOTE` - the product repository URL recorded in release records. It must differ from the harness repository remote.
+
+The harness creates local commits and issue records only. It does **not** create remote repositories or push; publishing is a separate, explicitly configured operation. The generated product evaluates the reviewed client rules - it is **not** the live delivery runtime. `RefundDesk` in this harness still serves deliveries.
 
 ## What it implements
 
@@ -169,6 +191,8 @@ id, then role tokens, then a whole name token.
 | `HARNESS_HOST` | `127.0.0.1` | Optional local HTTP transport bind address. |
 | `HARNESS_PORT` | `8765` | Optional local HTTP transport port. |
 | `HARNESS_ENV_FILE` | `.env` | Optional override path for the dotenv file (tests point this at a nonexistent file). |
+| `SIMHOURS_WORKDIR` | — (required for releases) | Product repository root; each product gets `<root>/<product_id>/`. |
+| `SIMHOURS_GIT_REMOTE` | — | Product repository URL recorded in releases; must differ from the harness remote. No push is performed. |
 
 See `.env.example`. `.env`, `data/`, and `artifacts/` are gitignored.
 

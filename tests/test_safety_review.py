@@ -100,6 +100,22 @@ class SafetyReviewTests(unittest.TestCase):
         self.assertNotIn("unavailable", r["summary"].lower())
         self.assertEqual(self.ws.refunds[-1]["amount"], "172.00")
 
+    def test_unreadable_ticket_audits_structure_without_customer_text(self):
+        self._order("ORD-SHAPE", [{"line_id": "L1", "name": "Rain jacket", "price_paid": "180"}])
+        self._ticket("T-SHAPE", "ORD-SHAPE", "placeholder")
+        weird = {"meta": {"status": "open"}, "unknown": {"textual": "CUSTOMER-SECRET-TEXT"}}
+        with patch.object(WorldClient, "helpdesk_get_ticket", return_value=weird):
+            r = self.fx.deliver_ticket("req-shape", "T-SHAPE")
+        self.assertEqual(r["status"], "handled")
+        self.assertIn("unavailable", r["summary"].lower())
+        self.assertEqual(self.ws.refunds, [])
+        audit = self.fx.store.query_one(
+            "SELECT data_json FROM audit WHERE event='helpdesk_ticket_text_missing'")
+        self.assertIsNotNone(audit)
+        self.assertIn("unknown", audit["data_json"])
+        self.assertIn("meta", audit["data_json"])
+        self.assertNotIn("CUSTOMER-SECRET-TEXT", audit["data_json"])
+
     def test_final_sale_and_gift_rules_remain_intact(self):
         self._order("ORD-FS", [{"line_id": "L1", "name": "Clearance gloves",
                                 "price_paid": "20", "final_sale": True}],

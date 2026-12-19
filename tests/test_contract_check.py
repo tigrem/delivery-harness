@@ -389,7 +389,8 @@ class ContractCheckRegressionTests(unittest.TestCase):
     def tearDown(self):
         self.fx.stop()
 
-    def _submit_check_product(self, order_id: str = "check-order-1") -> dict:
+    def _submit_check_product(self, order_id: str = "check-order-1", *,
+                              authorize: bool = True) -> dict:
         res = self.fx.call("submit_order", {
             "order_id": order_id,
             "run_id": "run-strict",
@@ -400,7 +401,11 @@ class ContractCheckRegressionTests(unittest.TestCase):
             "virtual_now": "2026-01-05T08:00:00Z",
         })
         self.assertTrue(res["accepted"], res)
-        return self.fx.wait_order(order_id, "live")
+        row = self.fx.wait_order(order_id, "live")
+        if authorize:
+            # The contract fixture explicitly establishes the threshold it uses.
+            self.fx.authorize_policy(order_id)
+        return row
 
     def _deliver(self, request_id: str, kind: str, payload: dict, *, virtual_now: str,
                  product_id: str = "check-order-1") -> dict:
@@ -485,7 +490,8 @@ class ContractCheckRegressionTests(unittest.TestCase):
         self.assertEqual(r3["served_by_version"], "1.0.0")
         self.assertEqual(before_money, (len(self.world.refunds), len(self.world.credits)))
 
-        # Change order: accepted promptly, reports the change order id, goes live as 1.1.0.
+        # Change order: accepted promptly, but a generic client's Halden-parsed
+        # change is held for review instead of being reported or activated.
         t0 = time.monotonic()
         change_submit = self.fx.call("submit_order", {
             "order_id": "check-change-1",
@@ -498,21 +504,24 @@ class ContractCheckRegressionTests(unittest.TestCase):
         })
         self.assertLess(time.monotonic() - t0, 10.0)
         self.assertTrue(change_submit["accepted"])
-        change_row = self.fx.wait_order("check-change-1", "live")
-        self.assertEqual(change_row["release_version"], "1.1.0")
-        self.assertEqual(self.world.change_reports[-1]["order_id"], "check-change-1")
-        self.assertEqual(self.world.change_reports[-1]["version"], "1.1.0")
-        self.assertEqual(self.world.change_reports[-1]["seq"], 102)
-        self.assertEqual(self.fx.store.active_policy("check-order-1")["version"], "1.1.0")
+        self.fx.wait_until(
+            lambda: (self.fx.store.get_change_order("check-change-1") or {}).get("state") == "needs_review",
+            message="generic change was not held for review",
+        )
+        change_row = self.fx.store.get_order("check-change-1")
+        self.assertEqual(change_row["stage"], "change_needs_review")
+        self.assertIsNone(change_row["release_version"])
+        self.assertEqual(self.world.change_reports, [])
+        self.assertEqual(self.fx.store.active_policy("check-order-1")["version"], "1.0.0")
 
-        # Delivery after change is served by 1.1.0.
+        # Delivery after the held change is still served by 1.0.0.
         self.world.set_balance("CKO-3", 4000)
         self.world.add_check_ticket("CK-3", "CKO-3", "Please refund $12.")
         r4 = self._deliver("check-change-1-delivery", "ticket.created",
                            {"order_id": "CKO-3", "ticket_id": "CK-3"},
                            virtual_now="2026-01-06T09:00:00Z")
         self.assertEqual(r4["status"], "handled", r4)
-        self.assertEqual(r4["served_by_version"], "1.1.0")
+        self.assertEqual(r4["served_by_version"], "1.0.0")
         self.assertEqual(self.world.refunds[-1]["amount_minor"], 1200)
 
         # No contract-check case failed with a world tool error or timeout.
@@ -521,6 +530,214 @@ class ContractCheckRegressionTests(unittest.TestCase):
         self.assertNotIn("relay_item_timeout", events)
         self.assertNotIn("order_failed", events)
         self.assertNotIn("change_failed", events)
+
+    def test_minimal_default_threshold_requires_approval_then_settles(self):
+        # No explicit client threshold: the engine default must not authorize a
+        # direct refund in the minimal-payments product.
+        self._submit_check_product("check-order-default", authorize=False)
+        self.world.set_balance("CKO-D", 10000)
+        self.world.add_check_ticket("CK-D", "CKO-D", "Please refund $45.50.")
+        r = self._deliver("CK-D", "ticket.created",
+                          {"order_id": "CKO-D", "ticket_id": "CK-D"},
+                          virtual_now="2026-01-05T09:01:30Z",
+                          product_id="check-order-default")
+        self.assertEqual(r["status"], "deferred", r)
+        self.assertEqual(self.world.refunds, [])
+        self.assertEqual(len(self.world.approval_requests), 1)
+        aid = self.world.approval_requests[0]["approval_id"]
+
+        ev = {"type": "approval.decided", "timestamp": "2026-01-05T09:02:00Z",
+              "data": {"approval_id": aid, "subject": "ticket", "amount": 4550,
+                       "decision": "approved", "by": "aoife"}}
+        settled = self.fx.orch.desk.process_webhook(ev, "wh-default-1")
+        self.assertTrue(settled.get("processed"), settled)
+        self.assertEqual(self.world.refunds[-1]["amount_minor"], 4550)
+
+        dup = self.fx.orch.desk.process_webhook(ev, "wh-default-2")
+        self.assertTrue(dup.get("duplicate"), dup)
+        self.assertEqual(len(self.world.refunds), 1)
+
+    def test_minimal_non_positive_explicit_amount_moves_no_money(self):
+        self._submit_check_product()
+        for i, text in enumerate(("Please refund $0.", "Please refund $0.00.")):
+            order_id = f"CKO-Z{i}"
+            self.world.set_balance(order_id, 10000)
+            self.world.add_check_ticket(f"CK-Z{i}", order_id, text)
+            r = self._deliver(f"CK-Z{i}", "ticket.created",
+                              {"order_id": order_id, "ticket_id": f"CK-Z{i}"},
+                              virtual_now="2026-01-05T09:03:00Z")
+            self.assertEqual(r["status"], "handled", r)
+            self.assertIn("valid amount", r["summary"])
+        self.assertEqual(self.world.refunds, [])
+        self.assertEqual(self.world.credits, [])
+        self.assertEqual(self.world.labels, [])
+        self.assertEqual(self.world.approval_requests, [])
+        self.assertEqual(self.fx.store.query_all("SELECT * FROM financial_actions"), [])
+        money_tools = {"payments_refund", "payments_issue_credit", "payments_credit", "payments_label"}
+        self.assertEqual([c for c in self.world.calls if c["tool"] in money_tools], [])
+
+    def test_minimal_zero_amount_does_not_request_approval_on_default_threshold(self):
+        self._submit_check_product("check-order-default", authorize=False)
+        self.world.set_balance("CKO-ZD", 10000)
+        self.world.add_check_ticket("CK-ZD", "CKO-ZD", "Please refund $0.")
+        r = self._deliver("CK-ZD", "ticket.created",
+                          {"order_id": "CKO-ZD", "ticket_id": "CK-ZD"},
+                          virtual_now="2026-01-05T09:03:30Z",
+                          product_id="check-order-default")
+        self.assertEqual(r["status"], "handled", r)
+        self.assertEqual(self.world.approval_requests, [])
+        self.assertEqual(self.world.refunds, [])
+        self.assertEqual(self.fx.store.query_all("SELECT * FROM financial_actions"), [])
+
+    def test_minimal_positive_and_absent_amounts_still_refund(self):
+        self._submit_check_product()
+        self.world.set_balance("CKO-P", 5000)
+        self.world.add_check_ticket("CK-P", "CKO-P", "Please refund $12.34.")
+        r = self._deliver("CK-P", "ticket.created",
+                          {"order_id": "CKO-P", "ticket_id": "CK-P"},
+                          virtual_now="2026-01-05T09:04:00Z")
+        self.assertEqual(r["status"], "handled", r)
+        self.assertEqual(self.world.refunds[-1]["amount_minor"], 1234)
+
+        self.world.set_balance("CKO-A", 3000)
+        self.world.add_check_ticket("CK-A", "CKO-A", "I would like a refund please.")
+        r = self._deliver("CK-A", "ticket.created",
+                          {"order_id": "CKO-A", "ticket_id": "CK-A"},
+                          virtual_now="2026-01-05T09:05:00Z")
+        self.assertEqual(r["status"], "handled", r)
+        self.assertEqual(self.world.refunds[-1]["amount_minor"], 3000)
+
+    def test_minimal_negated_requests_move_no_money(self):
+        self._submit_check_product()
+        messages = ["I don't want a refund", "Please do not refund me",
+                    "I don't need store credit"]
+        for i, text in enumerate(messages):
+            order_id = f"CKO-N{i}"
+            self.world.set_balance(order_id, 10000)
+            self.world.add_check_ticket(f"CK-N{i}", order_id, text)
+            r = self._deliver(f"CK-N{i}", "ticket.created",
+                              {"order_id": order_id, "ticket_id": f"CK-N{i}"},
+                              virtual_now="2026-01-05T09:06:00Z")
+            self.assertEqual(r["status"], "handled", r)
+            self.assertIn("did not request", r["summary"])
+        self.assertEqual(self.world.refunds, [])
+        self.assertEqual(self.world.credits, [])
+        self.assertEqual(self.world.labels, [])
+        self.assertEqual(self.world.approval_requests, [])
+        self.assertEqual(self.fx.store.query_all("SELECT * FROM financial_actions"), [])
+
+    def test_minimal_contrastive_requests_still_refund(self):
+        self._submit_check_product()
+        cases = [
+            ("I don't want store credit; please refund $20", 2000),
+            ("No credit, refund $10 to my card", 1000),
+        ]
+        for i, (text, expected_minor) in enumerate(cases):
+            order_id = f"CKO-C{i}"
+            self.world.set_balance(order_id, 5000)
+            self.world.add_check_ticket(f"CK-C{i}", order_id, text)
+            r = self._deliver(f"CK-C{i}", "ticket.created",
+                              {"order_id": order_id, "ticket_id": f"CK-C{i}"},
+                              virtual_now="2026-01-05T09:07:00Z")
+            self.assertEqual(r["status"], "handled", r)
+            self.assertEqual(self.world.refunds[-1]["amount_minor"], expected_minor)
+
+    def test_minimal_bare_mention_asks_for_clarification(self):
+        self._submit_check_product()
+        self.world.set_balance("CKO-AMB", 10000)
+        self.world.add_check_ticket("CK-AMB", "CKO-AMB", "maybe a refund?")
+        r = self._deliver("CK-AMB", "ticket.created",
+                          {"order_id": "CKO-AMB", "ticket_id": "CK-AMB"},
+                          virtual_now="2026-01-05T09:08:00Z")
+        self.assertIn("did not request", r["summary"])
+        self.assertEqual(self.world.refunds, [])
+        self.assertEqual(self.world.approval_requests, [])
+
+    def test_ambiguous_and_descriptive_messages_move_no_money(self):
+        self._submit_check_product()
+        messages = [
+            "Can you explain the refund policy?",
+            "Maybe refund $20?",
+            "I was already refunded $20.",
+            "The refund arrived yesterday; I need no further refund.",
+            "Do not refund $20.",
+            "I don't want a \u20ac20 refund, but refund the shipping instead.",
+            "I really don't think you should, under any circumstances, refund me.",
+        ]
+        for i, text in enumerate(messages):
+            order_id = f"CKO-Q{i}"
+            self.world.set_balance(order_id, 10000)
+            self.world.add_check_ticket(f"CK-Q{i}", order_id, text)
+            r = self._deliver(f"CK-Q{i}", "ticket.created",
+                              {"order_id": order_id, "ticket_id": f"CK-Q{i}"},
+                              virtual_now="2026-01-05T09:09:00Z")
+            self.assertEqual(r["status"], "handled", (text, r))
+            self.assertIn("did not request", r["summary"], text)
+            self.assertEqual(self.world.refunds, [], text)
+            self.assertEqual(self.world.credits, [], text)
+            self.assertEqual(self.world.labels, [], text)
+            self.assertEqual(self.world.approval_requests, [], text)
+        self.assertEqual(self.fx.store.query_all("SELECT * FROM financial_actions"), [])
+
+    def test_contrastive_requests_choose_the_affirmative_action(self):
+        self._submit_check_product()
+        self.world.set_balance("CKO-CR", 10000)
+        self.world.add_check_ticket("CK-CR", "CKO-CR",
+                                    "I do not want a refund, but I do want store credit.")
+        r = self._deliver("CK-CR", "ticket.created",
+                          {"order_id": "CKO-CR", "ticket_id": "CK-CR"},
+                          virtual_now="2026-01-05T09:10:00Z")
+        self.assertEqual(r["status"], "handled", r)
+        self.assertEqual(self.world.refunds, [])
+        self.assertEqual(self.world.credits[-1]["amount_minor"], 10000)
+
+        self.world.set_balance("CKO-RF", 10000)
+        self.world.add_check_ticket("CK-RF", "CKO-RF", "I don't want a refund; refund $20 instead.")
+        r = self._deliver("CK-RF", "ticket.created",
+                          {"order_id": "CKO-RF", "ticket_id": "CK-RF"},
+                          virtual_now="2026-01-05T09:11:00Z")
+        self.assertEqual(r["status"], "handled", r)
+        self.assertEqual(self.world.refunds[-1]["amount_minor"], 2000)
+
+    def test_component_request_without_confident_amount_clarifies(self):
+        self._submit_check_product()
+        messages = [
+            "Please refund the shipping charge.",
+            "Please refund the shipping, the \u20ac20 item was fine.",
+        ]
+        for i, text in enumerate(messages):
+            order_id = f"CKO-S{i}"
+            self.world.set_balance(order_id, 10000)
+            self.world.add_check_ticket(f"CK-S{i}", order_id, text)
+            r = self._deliver(f"CK-S{i}", "ticket.created",
+                              {"order_id": order_id, "ticket_id": f"CK-S{i}"},
+                              virtual_now="2026-01-05T09:12:00Z")
+            self.assertEqual(r["status"], "handled", (text, r))
+            self.assertIn("did not request", r["summary"], text)
+            self.assertEqual(self.world.refunds, [], text)
+            self.assertEqual(self.world.credits, [], text)
+            self.assertEqual(self.world.labels, [], text)
+            self.assertEqual(self.world.approval_requests, [], text)
+        self.assertEqual(self.fx.store.query_all("SELECT * FROM financial_actions"), [])
+
+    def test_component_and_remaining_requests_keep_their_amounts(self):
+        self._submit_check_product()
+        self.world.set_balance("CKO-SHIP", 10000)
+        self.world.add_check_ticket("CK-SHIP", "CKO-SHIP",
+                                    "Please refund the shipping charge, which was \u20ac20.")
+        r = self._deliver("CK-SHIP", "ticket.created",
+                          {"order_id": "CKO-SHIP", "ticket_id": "CK-SHIP"},
+                          virtual_now="2026-01-05T09:13:00Z")
+        self.assertEqual(r["status"], "handled", r)
+        self.assertEqual(self.world.refunds[-1]["amount_minor"], 2000)
+
+        self.world.set_balance("CKO-REM", 7000)
+        self.world.add_check_ticket("CK-REM", "CKO-REM", "Please refund the remaining balance.")
+        r = self._deliver("CK-REM", "ticket.created",
+                          {"order_id": "CKO-REM", "ticket_id": "CK-REM"},
+                          virtual_now="2026-01-05T09:14:00Z")
+        self.assertEqual(r["status"], "handled", r)
+        self.assertEqual(self.world.refunds[-1]["amount_minor"], 7000)
 
     def test_strict_refund_cap_credit_fallback_and_order_id_not_an_amount(self):
         self._submit_check_product()
