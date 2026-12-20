@@ -10,6 +10,17 @@ class ProductRepositoryError(RuntimeError):
     pass
 
 
+class ProductContentConflict(ProductRepositoryError):
+    """An existing order/version commit has different generated content."""
+
+
+def next_patch_version(version: str) -> str:
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", version or "")
+    if not m:
+        raise ProductRepositoryError(f"cannot advance malformed version {version!r}")
+    return f"{m.group(1)}.{m.group(2)}.{int(m.group(3)) + 1}"
+
+
 def safe_product_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name or "")) or "product"
 
@@ -157,7 +168,7 @@ class ProductRepository:
         if found:
             dirty = self._status()
             if dirty:
-                raise ProductRepositoryError(
+                raise ProductContentConflict(
                     f"product content for {key} differs from commit {found[0]}: "
                     f"{dirty[:300]}")
             return found[0]

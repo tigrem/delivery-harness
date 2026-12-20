@@ -21,7 +21,8 @@ from .policy import (
 from .product_gen import generate_product
 from .product_provider import provider_for
 from .product_repo import (
-    ProductRepository, ProductRepositoryError, canonical_product_slug, safe_product_name,
+    ProductContentConflict, ProductRepository, ProductRepositoryError,
+    canonical_product_slug, next_patch_version, safe_product_name,
 )
 from .product_runtime import content_digest
 from .selftest import run_self_checks
@@ -352,18 +353,51 @@ class Orchestrator:
                 "SELECT config_json FROM policies WHERE product_id=? AND version='1.0.0'",
                 (product_id,),
             )
-            product_release = self._generate_product(
-                product_id=product_id, client_name=client_name or "client",
-                order_id=order_id, version="1.0.0", mold=mold,
-                policy_record=json.loads((policy_row or {}).get("config_json") or "{}"),
-                expected_rule_kinds=[],
-            )
+            policy_config = (policy_row or {}).get("config_json") or "{}"
+            release_config = policy_config
+            release_version = "1.0.0"
+            for _ in range(10):
+                try:
+                    product_release = self._generate_product(
+                        product_id=product_id, client_name=client_name or "client",
+                        order_id=order_id, version=release_version, mold=mold,
+                        policy_record=json.loads(release_config),
+                        expected_rule_kinds=[],
+                    )
+                    break
+                except ProductContentConflict:
+                    next_version = next_patch_version(release_version)
+                    self.store.audit(
+                        "product_version_conflict",
+                        {"conflicted_version": release_version, "next_version": next_version},
+                        order_id=order_id, product_id=product_id,
+                    )
+                    next_record = json.loads(release_config)
+                    next_record["version"] = next_version
+                    release_config = json.dumps(next_record)
+                    self.store.add_policy(product_id, next_version, release_config, active=False)
+                    self._write_json(
+                        self.artifacts_dir / "builds" / product_id / f"{next_version}.json",
+                        {**build_manifest, "version": next_version,
+                         "recovered_from": release_version,
+                         "note": ("same policy content; new product version because the "
+                                  "existing commit content differed")},
+                    )
+                    self._write_json(
+                        self.artifacts_dir / "gates" / f"{product_id}-{next_version}.json",
+                        {**gate_record, "version": next_version,
+                         "recovered_from": release_version},
+                    )
+                    release_version = next_version
+            else:
+                raise RuntimeError(
+                    "could not resolve a product version after repeated content conflicts")
             prior_policy = self.store.active_policy(product_id)
             previous_policy_version = str(prior_policy["version"]) if prior_policy else ""
-            self.store.activate_policy(product_id, "1.0.0")
+            self.store.activate_policy(product_id, release_version)
             policy_activated = True
             release = {
-                "version": "1.0.0",
+                "version": release_version,
                 "product_id": product_id,
                 "repo_url": product_release.repo_url,
                 "commit_sha": product_release.commit,
@@ -383,8 +417,8 @@ class Orchestrator:
                     "repo_url": product_release.repo_url,
                     "commit_sha": product_release.commit,
                     "order_id": order_id,
-                    "version": "1.0.0",
-                    "issue": f"issues/{safe_product_name(order_id)}-v1.0.0.md",
+                    "version": release_version,
+                    "issue": f"issues/{safe_product_name(order_id)}-v{release_version}.md",
                     "checks": "passed",
                     "remote_verified": product_release.remote_verified,
                     "verified_sha": product_release.verified_sha or None,
@@ -394,20 +428,24 @@ class Orchestrator:
                     "content_sha256": product_release.content_sha256,
                 },
             }
-            self.store.add_release(product_id, "1.0.0", order_id, run_id, seq, release_record)
+            self.store.add_release(product_id, release_version, order_id, run_id, seq,
+                                   release_record)
             release_recorded = True
-            self.store.update_order(order_id, state="live", stage="live", release_version="1.0.0",
+            self.store.update_order(order_id, state="live", stage="live",
+                                    release_version=release_version,
                                     note="Initial release live.")
             self._write_json(
-                self.artifacts_dir / "releases" / f"{product_id}-1.0.0.json",
-                {"product_id": product_id, "version": "1.0.0", "order_id": order_id, "run_id": run_id,
+                self.artifacts_dir / "releases" / f"{product_id}-{release_version}.json",
+                {"product_id": product_id, "version": release_version,
+                 "order_id": order_id, "run_id": run_id,
                  "seq": seq, "release": release_record, "mark_build_complete_response": mark_res,
                  "ts": utc_now_iso()},
             )
             self._stage(product_id=product_id, order_id=order_id, stage="deploy+release",
-                        version="1.0.0", outcome="ok", duration_s=time.monotonic() - t3,
+                        version=release_version, outcome="ok",
+                        duration_s=time.monotonic() - t3,
                         detail=f"mark_build_complete seq={seq}")
-            self.store.audit("release_live", {"version": "1.0.0", "seq": seq},
+            self.store.audit("release_live", {"version": release_version, "seq": seq},
                              order_id=order_id, product_id=product_id)
         except Exception as e:
             if policy_activated and not release_recorded:

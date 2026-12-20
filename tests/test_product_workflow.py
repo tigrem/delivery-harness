@@ -12,9 +12,11 @@ from unittest.mock import patch
 from halden_harness.orchestrator import Orchestrator, _git_sha
 from halden_harness.product_gen import generate_product
 from halden_harness.product_provider import GhCliProvider, ProductProviderError
-from halden_harness.product_repo import ProductRepository, ProductRepositoryError
+from halden_harness.product_repo import (
+    ProductRepository, ProductRepositoryError, next_patch_version,
+)
 from halden_harness.store import Store
-from halden_harness.world import WorldClient
+from halden_harness.world import WorldClient, WorldToolError
 
 from .fixture import HarnessFixture
 from .test_missing_item_rule import RULE, SPOILED_RULE
@@ -317,6 +319,78 @@ class ProductWorkflowTests(unittest.TestCase):
                               "order-halden-1-1.0.0.json").read_text(encoding="utf-8"))
         self.assertEqual(release["release"]["repo_url"],
                          "https://products.example.invalid/Halden_Trail")
+
+    def _seed_product_commit(self, version: str, content: str):
+        repo = ProductRepository(self.products, "Halden_Trail",
+                                 remote=self.fx.orch.product_git_remote)
+        repo.ensure()
+        repo.write_files({"desk.py": f"# {content}\n", "policy.json": "{}\n"})
+        commit = repo.record_version(order_id="order-halden-1", version=version,
+                                     title="pre-seeded")
+        return repo, commit
+
+    def test_next_patch_version(self):
+        self.assertEqual(next_patch_version("1.0.0"), "1.0.1")
+        self.assertEqual(next_patch_version("2.3.9"), "2.3.10")
+        with self.assertRaises(ProductRepositoryError):
+            next_patch_version("1.0")
+        with self.assertRaises(ProductRepositoryError):
+            next_patch_version("not-a-version")
+
+    def test_clean_initial_release_is_1_0_0(self):
+        self.fx.submit_new_halden()
+        row = self.fx.wait_order("order-halden-1")
+        self.assertEqual(row["release_version"], "1.0.0")
+        self.assertEqual(self.fx.store.active_policy("order-halden-1")["version"], "1.0.0")
+        self.assertTrue((self.fx.artifacts_dir / "releases" / "order-halden-1-1.0.0.json").exists())
+        self.assertIsNone(self.fx.store.query_one(
+            "SELECT 1 FROM policies WHERE product_id='order-halden-1' AND version='1.0.1'"))
+
+    def test_conflicting_initial_version_recovers_to_patch(self):
+        repo, old = self._seed_product_commit("1.0.0", "old")
+        self.fx.submit_new_halden()
+        row = self.fx.wait_order("order-halden-1")
+        self.assertEqual(row["release_version"], "1.0.1")
+        self.assertEqual(self.fx.store.active_policy("order-halden-1")["version"], "1.0.1")
+        self.assertFalse((self.fx.artifacts_dir / "releases" / "order-halden-1-1.0.0.json").exists())
+        release = json.loads((self.fx.artifacts_dir / "releases" / "order-halden-1-1.0.1.json")
+                             .read_text(encoding="utf-8"))
+        self.assertEqual(release["release"]["version"], "1.0.1")
+        self.assertEqual(release["release"]["provenance"]["commit_sha"], repo.head())
+        self.assertEqual(repo._git("cat-file", "-e", f"{old}^{{commit}}", check=False).returncode, 0)
+        live = self.fx.store.query_one("SELECT data_json FROM audit WHERE event='release_live'")
+        self.assertEqual(json.loads(live["data_json"])["version"], "1.0.1")
+
+    def test_conflicting_candidate_patch_advances_again(self):
+        self._seed_product_commit("1.0.0", "old-a")
+        self._seed_product_commit("1.0.1", "old-b")
+        self.fx.submit_new_halden()
+        row = self.fx.wait_order("order-halden-1")
+        self.assertEqual(row["release_version"], "1.0.2")
+        self.assertEqual(self.fx.store.active_policy("order-halden-1")["version"], "1.0.2")
+
+    def test_recovery_retry_is_idempotent(self):
+        self._seed_product_commit("1.0.0", "old")
+        self.fx.submit_new_halden()
+        self.fx.wait_order("order-halden-1")
+        self.fx.orch._process_new_order("order-halden-1")
+        self.assertEqual(self.fx.store.active_policy("order-halden-1")["version"], "1.0.1")
+        self.assertIsNone(self.fx.store.query_one(
+            "SELECT 1 FROM policies WHERE product_id='order-halden-1' AND version='1.0.2'"))
+        self.assertEqual(self.fx.store.query_one(
+            "SELECT COUNT(*) n FROM releases WHERE product_id='order-halden-1' AND version='1.0.1'")["n"], 1)
+
+    def test_deploy_failure_after_recovery_rolls_back(self):
+        self._seed_product_commit("1.0.0", "old")
+        with patch.object(WorldClient, "mark_build_complete",
+                          side_effect=WorldToolError("mark_build_complete", "timeout")):
+            self.fx.submit_new_halden()
+            self.fx.wait_order("order-halden-1", "failed")
+        self.assertIsNone(self.fx.store.active_policy("order-halden-1"))
+        self.assertIsNone(self.fx.store.query_one(
+            "SELECT 1 FROM releases WHERE product_id='order-halden-1'"))
+        self.assertIsNotNone(self.fx.store.query_one(
+            "SELECT 1 FROM audit WHERE event='policy_activation_rolled_back'"))
 
     def test_product_version_commit_is_idempotent(self):
         repo = ProductRepository(self.products, "halden-order-1")
