@@ -55,6 +55,17 @@ GENERIC_MAX_QUESTIONS_PER_PERSON = 3
 GENERIC_MAX_TOTAL_QUESTIONS = 12
 
 
+_POLICY_SIGNAL_RE = re.compile(
+    r"(?:\d|\u20ac|\$|%|\brefund|\bcredit|\bapprov|\bphoto|\bonly\b|\bcutoff|\bcharge)",
+    re.I,
+)
+
+
+def _policy_signal(text: str) -> bool:
+    """Whether a reply contains a concrete policy indicator worth preserving."""
+    return bool(_POLICY_SIGNAL_RE.search(text or ""))
+
+
 def _generic_followups(reply: str, role: str) -> list[tuple[str, str]]:
     """Focused follow-up questions invited by a reply (evidence only).
 
@@ -290,6 +301,7 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
     qa: list[dict[str, Any]] = []
     discovered_statements: list[dict[str, Any]] = []
     discovered_rule_candidates: list[dict[str, Any]] = []
+    policy_signals: list[dict[str, Any]] = []
     discovery_failures: list[dict[str, Any]] = []
 
     # Public policy pages are part of the world's interface. They may be stale,
@@ -392,6 +404,11 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
                                                       source=f"discovery:{pid}"):
                     if candidate.to_dict() not in discovered_rule_candidates:
                         discovered_rule_candidates.append(candidate.to_dict())
+                if _policy_signal(str(reply)):
+                    signal = {"persona_id": pid, "role": role, "question": question,
+                              "response": str(reply), "source": f"discovery:{pid}"}
+                    if signal not in policy_signals:
+                        policy_signals.append(signal)
                 for follow, follow_trigger in _generic_followups(str(reply), role):
                     if turns + len(queue) >= GENERIC_MAX_QUESTIONS_PER_PERSON:
                         break
@@ -476,6 +493,7 @@ def run_discovery(world: WorldClient, store: Store, *, order_id: str, product_id
                 "The current build reuses the Halden refund engine and its policy defaults.",
             ],
             "discovered_rule_candidates": discovered_rule_candidates,
+            "policy_signals": policy_signals,
             "discovery_failures": discovery_failures,
             "engine_defaults": {
                 "policy": config.to_dict(),

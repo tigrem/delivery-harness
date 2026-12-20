@@ -112,7 +112,8 @@ def _merge_rules(record: dict[str, Any], rules: list[dict[str, Any]]) -> dict[st
 
 def _release_candidate(store: Store, change: dict[str, Any], record: dict[str, Any],
                        rules: list[dict[str, Any]], *, product_root: Any,
-                       product_remote: str, provider: Any) -> dict[str, Any]:
+                       product_remote: str, provider: Any,
+                       excluded_rules: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Generate, check, commit, publish and verify the product from the approved rules."""
     product_id = str(change.get("product_id") or "")
     order_id = str(change.get("order_id") or "")
@@ -160,13 +161,17 @@ def _release_candidate(store: Store, change: dict[str, Any], record: dict[str, A
             "verified_sha": commit if verified else None,
             "released_at": utc_now_iso(), "activated": True,
             "content_sha256": content_digest(files["desk.py"], files["policy.json"]),
+            "approved_rule_ids": [str(r.get("rule_id")) for r in rules if isinstance(r, dict)],
+            "approved_rule_kinds": [str(r.get("kind")) for r in rules if isinstance(r, dict)],
+            "excluded_rules": list(excluded_rules or []),
         },
     }
 
 
 def approve_change(store: Store, order_id: str, reviewer: str, reason: str = "", *,
                    product_root: Any = None, product_remote: str = "",
-                   provider: Any = None) -> dict[str, Any]:
+                   provider: Any = None,
+                   rule_ids: list[str] | None = None) -> dict[str, Any]:
     reviewer = (reviewer or "").strip()
     if not reviewer:
         return {"order_id": order_id, "error": "reviewer is required"}
@@ -207,7 +212,39 @@ def approve_change(store: Store, order_id: str, reviewer: str, reason: str = "",
         # Do not activate rules before the matching product version is ready.
         return {"order_id": order_id,
                 "error": "product release configuration is required; rules were not activated"}
-    warnings = _warnings(rules)
+    if rule_ids is None:
+        selected = list(rules)
+        excluded: list[dict[str, Any]] = []
+    else:
+        wanted = [str(r).strip() for r in rule_ids]
+        if not wanted or any(not r for r in wanted):
+            return {"order_id": order_id, "error": "rule selection must be non-empty ids"}
+        if len(wanted) != len(set(wanted)):
+            return {"order_id": order_id, "error": "duplicate rule ids were supplied"}
+        by_id = {str(r.get("rule_id")): r for r in rules if isinstance(r, dict)}
+        unknown = [r for r in wanted if r not in by_id]
+        if unknown:
+            return {"order_id": order_id,
+                    "error": f"unknown rule ids {unknown}; known: {sorted(by_id)}"}
+        selected = [by_id[r] for r in wanted]
+        selected_ids = set(wanted)
+        excluded = [r for r in rules
+                    if isinstance(r, dict) and str(r.get("rule_id")) not in selected_ids]
+    excluded_details: list[dict[str, Any]] = []
+    for rule in excluded:
+        if not isinstance(rule, dict):
+            continue
+        kind = str(rule.get("kind"))
+        excluded_details.append({
+            "rule_id": str(rule.get("rule_id")),
+            "kind": kind,
+            "reason": CAPABILITY_WARNINGS.get(kind) or "not selected by the reviewer",
+        })
+    excluded_kinds = [
+        str(r.get("kind")) for r in excluded if isinstance(r, dict)
+    ]
+
+    warnings = _warnings(selected)
     if warnings:
         # Capability-dependent rules cannot be activated: the harness cannot
         # execute them, so releasing them would be a false product claim.
@@ -215,7 +252,8 @@ def approve_change(store: Store, order_id: str, reviewer: str, reason: str = "",
         detail = "; ".join(w["warning"] for w in warnings)
         store.audit("change_review_blocked",
                     {"rule_kinds": blocked,
-                     "capabilities": [w["warning"] for w in warnings]},
+                     "capabilities": [w["warning"] for w in warnings],
+                     "excluded_rules": excluded_details},
                     order_id=order_id, product_id=product_id)
         return {"order_id": order_id,
                 "error": (f"cannot approve: rules {blocked} require unavailable "
@@ -225,12 +263,13 @@ def approve_change(store: Store, order_id: str, reviewer: str, reason: str = "",
     # The product is generated from the policy that will actually be active:
     # the existing base values plus the approved rules (never the candidate's
     # Halden-parsed values).
-    merged = _merge_rules(_record(active), rules)
+    merged = _merge_rules(_record(active), selected)
     try:
-        release = _release_candidate(store, change, merged, rules,
+        release = _release_candidate(store, change, merged, selected,
                                      product_root=product_root,
                                      product_remote=product_remote,
-                                     provider=provider)
+                                     provider=provider,
+                                     excluded_rules=excluded_details)
     except Exception as e:
         store.audit("change_review_product_failed",
                     {"error_type": type(e).__name__}, order_id=order_id, product_id=product_id)
@@ -241,17 +280,22 @@ def approve_change(store: Store, order_id: str, reviewer: str, reason: str = "",
     order = store.get_order(order_id) or {}
     note = (f"Reviewed rules released with product commit {release['commit_sha']}; "
             "platform change report not sent.")
-    if warnings:
-        note += " Unresolved capabilities: " + "; ".join(w["warning"] for w in warnings)
+    approved_ids = [str(r.get("rule_id")) for r in selected if isinstance(r, dict)]
+    approved_kinds = [str(r.get("kind")) for r in selected if isinstance(r, dict)]
+    if excluded_details:
+        note += " Excluded (not activated, require a new change order): " + ", ".join(
+            str(d["kind"]) for d in excluded_details) + "."
     store.activate_reviewed_change(
         order_id=order_id, product_id=product_id, version=target,
         config_json=json.dumps(merged), release=release, reviewer=reviewer,
         run_id=str(order.get("run_id") or "") or None,
         seq=None, note=note,
+        approved_rule_ids=approved_ids, approved_rule_kinds=approved_kinds,
+        excluded_rules=excluded_details,
     )
     return {"order_id": order_id, "approved": True, "active_version": target,
             "commit_sha": release["commit_sha"], "repo_url": release["repo_url"],
-            "rules": [r.get("kind") for r in rules if isinstance(r, dict)],
+            "rules": approved_kinds, "excluded_rules": excluded_details,
             "capability_warnings": warnings}
 
 
@@ -282,7 +326,8 @@ def reject_change(store: Store, order_id: str, reviewer: str, reason: str = "") 
 
 def run_review_command(action: str, *, store: Store, order_id: str = "", reviewer: str = "",
                        reason: str = "", product_root: Any = None,
-                       product_remote: str = "", provider: Any = None) -> int:
+                       product_remote: str = "", provider: Any = None,
+                       rule_ids: list[str] | None = None) -> int:
     if action == "list":
         result: Any = {"pending": pending_changes(store)}
     elif not order_id:
@@ -292,7 +337,8 @@ def run_review_command(action: str, *, store: Store, order_id: str = "", reviewe
     elif action == "approve":
         result = approve_change(store, order_id, reviewer, reason,
                                 product_root=product_root,
-                                product_remote=product_remote, provider=provider)
+                                product_remote=product_remote, provider=provider,
+                                rule_ids=rule_ids)
     elif action == "reject":
         result = reject_change(store, order_id, reviewer, reason)
     else:

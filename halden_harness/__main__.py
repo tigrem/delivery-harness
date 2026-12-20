@@ -59,6 +59,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--order", default="", help="change order id for --review show/approve/reject")
     parser.add_argument("--reviewer", default="", help="reviewer name recorded on approve/reject")
     parser.add_argument("--reason", default="", help="review note recorded on approve/reject")
+    parser.add_argument("--rules", default=None,
+                        help="comma-separated rule ids to approve individually")
     parser.add_argument("--diagnostic", action="store_true",
                         help="read-only mode: only allowlisted world tools; no mutations")
     args = parser.parse_args(argv)
@@ -98,10 +100,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.review:
         from .review import run_review_command
+        rule_ids = None
+        if args.rules is not None:
+            parts = args.rules.split(",")
+            if not args.rules.strip() or any(not part.strip() for part in parts):
+                print(json.dumps({
+                    "error": "--rules must contain comma-separated, non-empty rule IDs"
+                }))
+                return 2
+            rule_ids = [part.strip() for part in parts]
+
         return run_review_command(args.review, store=Store(settings.db_path),
                                   order_id=args.order, reviewer=args.reviewer,
                                   reason=args.reason, product_root=settings.workdir,
-                                  product_remote=settings.git_remote)
+                                  product_remote=settings.git_remote,
+                                  rule_ids=rule_ids)
 
     if settings.config_errors:
         for error in settings.config_errors:

@@ -551,7 +551,10 @@ class Store:
     def activate_reviewed_change(self, *, order_id: str, product_id: str, version: str,
                                  config_json: str, release: dict[str, Any],
                                  reviewer: str, run_id: str | None = None,
-                                 seq: int | None = None, note: str = "") -> None:
+                                 seq: int | None = None, note: str = "",
+                                 approved_rule_ids: list[str] | None = None,
+                                 approved_rule_kinds: list[str] | None = None,
+                                 excluded_rules: list[dict[str, Any]] | None = None) -> None:
         """Install a reviewed policy, its release record and change state atomically."""
         now = utc_now_iso()
         provenance = release.get("provenance") if isinstance(release.get("provenance"), dict) else {}
@@ -593,6 +596,9 @@ class Store:
                         "checks": provenance.get("checks"),
                         "remote_verified": provenance.get("remote_verified"),
                         "verified_sha": provenance.get("verified_sha"),
+                        "approved_rule_ids": list(approved_rule_ids or []),
+                        "approved_rule_kinds": list(approved_rule_kinds or []),
+                        "excluded_rules": list(excluded_rules or []),
                     })),
                 )
 

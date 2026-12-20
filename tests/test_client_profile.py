@@ -61,9 +61,20 @@ class ClientMoldTests(unittest.TestCase):
         self.assertTrue(mold["requirements"]["defaults_marked"])
         self.assertIn("refund_engine", mold["requirements"]["defaults_marked"])
         dumped = json.dumps(mold["requirements"])
-        self.assertNotIn("Halden Trail Support", dumped)
-        self.assertNotIn("Rosa", dumped)
-        self.assertNotIn('"R1"', dumped)
+        signals = mold["requirements"].get("policy_signals") or []
+        if signals:
+            self.assertTrue(all(str(s["source"]).startswith("discovery:") for s in signals))
+        # A client's verbatim words may be quoted as evidence, but the mold must
+        # not claim Halden rules, identity or defaults as client requirements.
+        non_evidence = {k: v for k, v in mold["requirements"].items()
+                        if k != "policy_signals"}
+        self.assertNotIn("Halden Trail Support", json.dumps(non_evidence))
+        self.assertNotIn("Rosa", json.dumps(non_evidence))
+        self.assertNotIn('"R1"', json.dumps(non_evidence))
+        self.assertEqual(mold["requirements"]["rules"], {})
+        self.assertNotIn("client_rules", mold["policy"])
+        if "Halden Trail Support" in dumped:
+            self.assertIn("Halden Trail Support", json.dumps(signals))
         self.assertIn("engine_defaults", mold["requirements"])
 
 

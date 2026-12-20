@@ -166,9 +166,36 @@ class GenericDiscoveryTests(unittest.TestCase):
         self.assertIn("missing_item_approval", kinds)
         self.assertEqual(candidates[0]["source"], "discovery:p1")
 
+    def test_policy_signals_preserve_evidence_without_activating_rules(self):
+        reply = ("Missing items are refunded to the card at the meal's price. "
+                 "Spoiled items get store credit for the meal, and only with a photo.")
+        _, mold = self._run([_person(role="accounts")], lambda pid, q, n: reply)
+        signals = mold["requirements"]["policy_signals"]
+        self.assertGreaterEqual(len(signals), 1)
+        first = signals[0]
+        self.assertEqual(first["persona_id"], "p1")
+        self.assertEqual(first["role"], "accounts")
+        self.assertEqual(first["response"], reply)
+        self.assertEqual(first["source"], "discovery:p1")
+        self.assertTrue(first["question"])
+        # Evidence only: no executable rule is created.
+        self.assertEqual(mold["requirements"]["rules"], {})
+        self.assertNotIn("client_rules", mold["policy"])
+
+    def test_photo_dependent_credit_is_preserved(self):
+        _, mold = self._run([_person()], lambda pid, q, n:
+                            "Spoiled items get store credit only with a photo.")
+        self.assertGreaterEqual(len(mold["requirements"]["policy_signals"]), 1)
+
+    def test_threshold_and_channel_evidence_is_preserved(self):
+        _, mold = self._run([_person()], lambda pid, q, n:
+                            "Approval is required above \u20ac20 in #accounts.")
+        self.assertGreaterEqual(len(mold["requirements"]["policy_signals"]), 1)
+
     def test_vague_reply_creates_no_rule_candidate(self):
         _, mold = self._run([_person()], lambda pid, q, n: "We just want customers happy.")
         self.assertEqual(mold["requirements"]["discovered_rule_candidates"], [])
+        self.assertEqual(mold["requirements"]["policy_signals"], [])
 
     def test_transient_ask_failure_is_recorded(self):
         def replies(pid, question, n):
